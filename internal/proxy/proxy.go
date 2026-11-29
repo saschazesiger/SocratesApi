@@ -70,8 +70,7 @@ type Proxy struct {
 	// auto mode
 	leaseID      string               // the model the running requests use
 	leaseN       int                  // how many
-	leaseFree    chan struct{}        // closed when leaseN drops to 0
-	wanting      map[string]int       // requests waiting for a lease, per model
+	queue        []*leaseWaiter       // requests waiting for the engine, in order
 	lastUsed     map[string]time.Time // when a model last served a request
 	lastActivity time.Time            // when the last request ended
 }
@@ -122,8 +121,6 @@ func New(e Engine, st *store.Store) *Proxy {
 		client:     &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, DisableCompression: true}},
 		inflight:   map[string]*Req{},
 		Logf:       func(string, ...any) {},
-		leaseFree:  make(chan struct{}),
-		wanting:    map[string]int{},
 		lastUsed:   map[string]time.Time{},
 	}
 }

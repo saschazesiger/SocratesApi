@@ -71,30 +71,30 @@ func (e *Engine) gpuUsed() int64 {
 
 // runSpeech starts CrispASR's server for a speech model and follows it until
 // it exits, as runModel does for llama-server.
-func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
+func (e *Engine) runSpeech(ctx context.Context, r *run, m store.Model) {
 	paths, _ := e.files(m)
 	settings := ParseSettings(m.Settings)
-	e.set(func(s *Status) {
+	e.setFor(r, func(s *Status) {
 		restarts := s.Restarts
 		*s = Status{State: Starting, Message: "Starting CrispASR", Since: store.Now(),
 			ModelID: m.ID, ModelName: m.Name, Kind: KindTranscription, Restarts: restarts}
 	})
 	if e.cfg.CrispASR == "" {
-		e.fail("This image has no CrispASR, which runs speech recognition models. Update Socrates API.")
+		e.failFor(r, "This image has no CrispASR, which runs speech recognition models. Update Socrates API.")
 		return
 	}
 	if _, err := os.Stat(e.cfg.CrispASR); err != nil {
-		e.fail("CrispASR, which runs speech recognition models, is missing (" + e.cfg.CrispASR + "). Update Socrates API.")
+		e.failFor(r, "CrispASR, which runs speech recognition models, is missing ("+e.cfg.CrispASR+"). Update Socrates API.")
 		return
 	}
 	if len(paths) == 0 {
-		e.fail("The model has no file. Delete it and add it again.")
+		e.failFor(r, "The model has no file. Delete it and add it again.")
 		return
 	}
 	e.dropOtherModels(m.ID)
 	meta, _, err := ReadMeta(paths, false)
 	if err != nil {
-		e.fail(fmt.Sprintf("The model file cannot be read (%v). Delete the model and add it again.", err))
+		e.failFor(r, fmt.Sprintf("The model file cannot be read (%v). Delete the model and add it again.", err))
 		return
 	}
 	plan := speechPlan(paths, meta)
@@ -108,7 +108,7 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 	e.placement = plan.Placement
 	e.paths = nil // nothing is used from RAM: no residency to measure
 	e.mu.Unlock()
-	e.set(func(st *Status) {
+	e.setFor(r, func(st *Status) {
 		st.Args = append([]string{e.cfg.CrispASR}, args...)
 		st.Fits = plan.Fits
 		st.Summary = plan.Summary
@@ -130,13 +130,13 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
-		e.fail("CrispASR could not be started: " + err.Error())
+		e.failFor(r, "CrispASR could not be started: "+err.Error())
 		return
 	}
 	e.mu.Lock()
 	e.pid = cmd.Process.Pid
 	e.mu.Unlock()
-	e.set(func(st *Status) {
+	e.setFor(r, func(st *Status) {
 		st.State = Loading
 		st.Stage = "speech"
 		st.Message = "Loading the speech model onto the GPU"
@@ -152,8 +152,9 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 	go func() { wg.Wait(); exited <- cmd.Wait() }()
 
 	readyCtx, stopWatch := context.WithCancel(ctx)
-	defer stopWatch()
-	go e.watchSpeechReady(readyCtx, before)
+	watched := make(chan struct{})
+	go func() { defer close(watched); e.watchSpeechReady(readyCtx, r, before) }()
+	defer func() { stopWatch(); <-watched }()
 
 	select {
 	case err := <-exited:
@@ -164,7 +165,7 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 		if reason == "" {
 			reason = "CrispASR stopped unexpectedly (" + exitText(err) + ")"
 		}
-		e.set(func(st *Status) {
+		e.setFor(r, func(st *Status) {
 			st.State = Crashed
 			st.Error = reason
 			st.Message = "Crashed: " + reason
@@ -189,7 +190,7 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 
 // watchSpeechReady asks CrispASR's /health until it answers, then marks the
 // engine ready and measures what the model took on the GPU.
-func (e *Engine) watchSpeechReady(ctx context.Context, gpuBefore int64) {
+func (e *Engine) watchSpeechReady(ctx context.Context, r *run, gpuBefore int64) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -202,9 +203,17 @@ func (e *Engine) watchSpeechReady(ctx context.Context, gpuBefore int64) {
 		if !ok {
 			continue
 		}
+		after := int64(-1)
 		if gpuBefore >= 0 {
-			if after := e.gpuUsed(); after > gpuBefore {
-				e.mu.Lock()
+			after = e.gpuUsed()
+		}
+		e.mu.Lock()
+		if e.run != r || r.stopping || ctx.Err() != nil {
+			e.mu.Unlock()
+			return
+		}
+		if gpuBefore >= 0 {
+			if after > gpuBefore {
 				if pl := e.placement; pl != nil {
 					pl.Source = "measured"
 					if d := after - gpuBefore - pl.GPU.Weights; d > 0 {
@@ -213,13 +222,11 @@ func (e *Engine) watchSpeechReady(ctx context.Context, gpuBefore int64) {
 						pl.GPU.Weights = after - gpuBefore
 					}
 				}
-				e.mu.Unlock()
 			}
 		}
-		e.mu.Lock()
 		e.readyAt = time.Now()
 		e.mu.Unlock()
-		e.set(func(s *Status) {
+		e.setFor(r, func(s *Status) {
 			s.State = Ready
 			s.Stage = ""
 			s.Progress = nil

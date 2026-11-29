@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/saschazesiger/SocratesApi/internal/store"
@@ -157,55 +158,81 @@ func (p *Proxy) latest(ms []modelInfo) modelInfo {
 // --- leases: a switch waits for the requests of the model before ----------------
 
 // lease holds the engine on one model while a request runs. A request for
-// another model waits until the running ones are done; while it waits, new
-// requests for the running model wait too, so it is not starved.
+// another model waits until the running ones are done; requests are served
+// in the order they came, all waiting requests of the next model together,
+// and a request for the running model does not join it while another model
+// waits (so neither side starves).
 func (p *Proxy) lease(ctx context.Context, id string) (func(), error) {
 	p.mu.Lock()
-	p.wanting[id]++
+	if (p.leaseN == 0 && len(p.queue) == 0) || (p.leaseN > 0 && p.leaseID == id && len(p.queue) == 0) {
+		p.leaseID = id
+		p.leaseN++
+		p.mu.Unlock()
+		return p.releaser(id), nil
+	}
+	w := &leaseWaiter{id: id, granted: make(chan struct{})}
+	p.queue = append(p.queue, w)
 	p.mu.Unlock()
-	defer func() {
+	select {
+	case <-w.granted:
+		return p.releaser(id), nil
+	case <-ctx.Done():
 		p.mu.Lock()
-		if p.wanting[id]--; p.wanting[id] <= 0 {
-			delete(p.wanting, id)
-		}
-		p.mu.Unlock()
-	}()
-	for {
-		p.mu.Lock()
-		othersWait := false
-		for k := range p.wanting {
-			if k != id {
-				othersWait = true
-			}
-		}
-		if p.leaseN == 0 || (p.leaseID == id && !othersWait) {
-			p.leaseID = id
-			p.leaseN++
-			p.mu.Unlock()
-			var once bool
-			return func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if once {
-					return
-				}
-				once = true
-				p.leaseN--
-				p.lastUsed[id] = time.Now()
-				p.lastActivity = time.Now()
-				if p.leaseN == 0 {
-					close(p.leaseFree)
-					p.leaseFree = make(chan struct{})
-				}
-			}, nil
-		}
-		free := p.leaseFree
-		p.mu.Unlock()
 		select {
-		case <-free:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-w.granted:
+			// Granted meanwhile: give it back.
+			p.mu.Unlock()
+			p.releaser(id)()
+		default:
+			for k, x := range p.queue {
+				if x == w {
+					p.queue = append(p.queue[:k], p.queue[k+1:]...)
+					break
+				}
+			}
+			p.grantLocked()
+			p.mu.Unlock()
 		}
+		return nil, ctx.Err()
+	}
+}
+
+type leaseWaiter struct {
+	id      string
+	granted chan struct{}
+}
+
+// grantLocked hands a free engine to the model that waited longest, with
+// all of its waiting requests. p.mu is held.
+func (p *Proxy) grantLocked() {
+	if p.leaseN > 0 || len(p.queue) == 0 {
+		return
+	}
+	next := p.queue[0].id
+	rest := p.queue[:0]
+	for _, w := range p.queue {
+		if w.id == next {
+			p.leaseN++
+			close(w.granted)
+		} else {
+			rest = append(rest, w)
+		}
+	}
+	p.queue = rest
+	p.leaseID = next
+}
+
+func (p *Proxy) releaser(id string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.leaseN--
+			p.lastUsed[id] = time.Now()
+			p.lastActivity = time.Now()
+			p.grantLocked()
+		})
 	}
 }
 
@@ -268,17 +295,22 @@ func (p *Proxy) idleCheck(now time.Time) {
 	if readyAt.IsZero() {
 		return // loading: not idle
 	}
+	// Under the lock until the engine is parked: a request that comes now
+	// either holds its lease before the check or loads the model again
+	// after (Use clears the park). The engine never calls the proxy while
+	// it holds its own lock, so this order is safe.
 	p.mu.Lock()
-	busy := len(p.inflight) > 0 || p.leaseN > 0
+	busy := len(p.inflight) > 0 || p.leaseN > 0 || len(p.queue) > 0
 	since := p.lastActivity
-	p.mu.Unlock()
 	if readyAt.After(since) {
 		since = readyAt
 	}
-	if busy || now.Sub(since) < a.Idle {
-		return
+	parked := false
+	if !busy && now.Sub(since) >= a.Idle {
+		parked = p.Engine.Park()
 	}
-	if p.Engine.Park() {
+	p.mu.Unlock()
+	if parked {
 		p.Logf("auto mode: %s unloaded after %s without requests", p.Engine.ActiveID(), a.Idle)
 		p.changed()
 	}

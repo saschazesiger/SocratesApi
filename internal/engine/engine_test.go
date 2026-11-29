@@ -144,3 +144,28 @@ func TestSpeechLanguage(t *testing.T) {
 		t.Error("speech architectures")
 	}
 }
+
+// A run that is being stopped (a switch began) cannot mark the engine
+// ready any more: requests for the next model must not reach it.
+func TestStoppingRunCannotSetReady(t *testing.T) {
+	e := New(Config{}, nil, nil)
+	old := &run{modelID: "a"}
+	e.run = old
+	e.mu.Lock()
+	old.stopping = true
+	e.mu.Unlock()
+	e.setFor(old, func(s *Status) { s.State = Ready; s.ModelID = "b" })
+	if e.Status().State == Ready {
+		t.Fatal("a stopping run set the state")
+	}
+	cur := &run{modelID: "b"}
+	e.run = cur
+	e.setFor(old, func(s *Status) { s.State = Ready })
+	if e.Status().State == Ready || e.servesModel("b") {
+		t.Fatal("a replaced run set the state")
+	}
+	e.setFor(cur, func(s *Status) { s.State = Ready; s.ModelID = "b" })
+	if !e.servesModel("b") || e.servesModel("a") {
+		t.Fatal("the current run could not set the state")
+	}
+}

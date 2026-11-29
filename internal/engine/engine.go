@@ -105,6 +105,7 @@ type Engine struct {
 }
 
 type run struct {
+	stopping bool // set under e.mu before it is cancelled: its status writes are dropped from then on
 	modelID  string
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -160,6 +161,18 @@ func (e *Engine) Use(id string, name string) error {
 	e.mu.Lock()
 	wasParked := e.parked
 	e.parked = false
+	if switched && e.run != nil && e.run.modelID != id {
+		// The old server's status writes end here, before anything else.
+		e.run.stopping = true
+	}
+	if !switched && e.status.State == Failed && e.status.ModelID == id {
+		// Auto mode tries a failed model again with the next request.
+		e.restartReq = true
+		e.status.Restarts = 0
+		e.status.State = Starting
+		e.status.Message = "Loading " + name
+		e.status.Since = store.Now()
+	}
 	if switched || (wasParked && e.status.State == Unloaded) || e.status.State == Stopped {
 		// Not ready from now on, so no request reaches the old server
 		// before the run loop has stopped it.
@@ -348,7 +361,7 @@ func (e *Engine) WaitFor(ctx context.Context, id string) error {
 		st := e.Status()
 		switch st.State {
 		case Ready:
-			if id == "" || st.ModelID == id {
+			if id == "" || e.servesModel(id) {
 				return nil
 			}
 		case Stopped:
@@ -371,6 +384,14 @@ func (e *Engine) WaitFor(ctx context.Context, id string) error {
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// servesModel reports whether the current run is this model's, ready and
+// not being stopped.
+func (e *Engine) servesModel(id string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.status.State == Ready && e.status.ModelID == id && e.run != nil && e.run.modelID == id && !e.run.stopping
 }
 
 // Plan computes a placement for a model with the given settings without
@@ -485,6 +506,9 @@ func (e *Engine) Run(ctx context.Context) {
 		restart := e.restartReq
 		e.restartReq = false
 		parked := e.parked && active != ""
+		if parked && cur != nil {
+			cur.stopping = true
+		}
 		if parked && cur != nil && (e.status.State == Ready || e.status.State == Loading || e.status.State == Starting || e.status.State == Planning) {
 			// Not ready from here on, in the same lock as Use clears the flag.
 			e.status.State = Starting
@@ -618,6 +642,9 @@ func (e *Engine) clearPlacement() {
 }
 
 func (e *Engine) stopRun(r *run) {
+	e.mu.Lock()
+	r.stopping = true
+	e.mu.Unlock()
 	r.cancel()
 	<-r.done
 	e.mu.Lock()
@@ -635,7 +662,7 @@ func (e *Engine) startRun(parent context.Context, m store.Model) {
 	e.mu.Unlock()
 	go func() {
 		defer close(r.done)
-		e.runModel(ctx, m)
+		e.runModel(ctx, r, m)
 	}()
 }
 
@@ -651,12 +678,12 @@ func kindOf(m store.Model) string {
 }
 
 // runModel plans, starts and follows one llama-server until it exits.
-func (e *Engine) runModel(ctx context.Context, m store.Model) {
+func (e *Engine) runModel(ctx context.Context, r *run, m store.Model) {
 	if kindOf(m) == KindTranscription {
-		e.runSpeech(ctx, m)
+		e.runSpeech(ctx, r, m)
 		return
 	}
-	e.set(func(s *Status) {
+	e.setFor(r, func(s *Status) {
 		restarts := s.Restarts
 		*s = Status{State: Planning, Message: "Planning where the model goes: GPU, RAM or NVMe", Since: store.Now(),
 			ModelID: m.ID, ModelName: m.Name, Restarts: restarts}
@@ -666,7 +693,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	e.dropOtherModels(m.ID)
 	meta, f, err := ReadMeta(paths, mmproj != "")
 	if err != nil {
-		e.fail(fmt.Sprintf("The model file cannot be read (%v). Delete the model and download it again.", err))
+		e.failFor(r, fmt.Sprintf("The model file cannot be read (%v). Delete the model and download it again.", err))
 		return
 	}
 	plan := e.planner.Make(ctx, paths, fileSize(mmproj), settings, f, meta, e.systemFor(m.ID))
@@ -674,7 +701,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 		return
 	}
 	if !plan.OK {
-		e.fail("Planning failed: " + plan.Error)
+		e.failFor(r, "Planning failed: "+plan.Error)
 		return
 	}
 	s := settings.withDefaults(meta)
@@ -688,7 +715,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	e.placement = plan.Placement
 	e.paths = paths
 	e.mu.Unlock()
-	e.set(func(st *Status) {
+	e.setFor(r, func(st *Status) {
 		st.State = Starting
 		st.Message = "Starting llama.cpp"
 		st.Since = store.Now()
@@ -711,7 +738,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
-		e.fail("llama-server could not be started: " + err.Error())
+		e.failFor(r, "llama-server could not be started: "+err.Error())
 		return
 	}
 	e.mu.Lock()
@@ -724,7 +751,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	tail := &lineTail{max: 60}
-	go func() { defer wg.Done(); e.readState(stdout, m, plan) }()
+	go func() { defer wg.Done(); e.readState(r, stdout, m, plan) }()
 	go func() { defer wg.Done(); e.readLog(stderr, tail) }()
 
 	exited := make(chan error, 1)
@@ -746,7 +773,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 				reason += "; if nobody stopped it, the system may have run out of RAM"
 			}
 		}
-		e.set(func(st *Status) {
+		e.setFor(r, func(st *Status) {
 			st.State = Crashed
 			st.Error = reason
 			st.Message = "Crashed: " + reason
@@ -784,6 +811,31 @@ func exitText(err error) string {
 		return "exit code " + strconv.Itoa(ee.ExitCode())
 	}
 	return err.Error()
+}
+
+// setFor changes the status for a run, unless that run is no longer the
+// current one or is being stopped: a server that reports "ready" after a
+// switch began must not make the next model's requests reach it.
+func (e *Engine) setFor(r *run, fn func(s *Status)) {
+	e.mu.Lock()
+	if e.run != r || r.stopping {
+		e.mu.Unlock()
+		return
+	}
+	fn(&e.status)
+	e.mu.Unlock()
+	if e.OnChange != nil {
+		e.OnChange()
+	}
+}
+
+func (e *Engine) failFor(r *run, msg string) {
+	e.mu.Lock()
+	current := e.run == r && !r.stopping
+	e.mu.Unlock()
+	if current {
+		e.fail(msg)
+	}
 }
 
 func (e *Engine) fail(msg string) {
@@ -881,8 +933,8 @@ var stageText = map[string]string{
 	"mmproj_model": "Loading the vision projector",
 }
 
-func (e *Engine) readState(r io.Reader, m store.Model, plan Plan) {
-	sc := bufio.NewScanner(r)
+func (e *Engine) readState(r *run, out io.Reader, m store.Model, plan Plan) {
+	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
 		line := sc.Text()
@@ -927,7 +979,7 @@ func (e *Engine) readState(r io.Reader, m store.Model, plan Plan) {
 			if overall == 0 {
 				// Before llama.cpp counts, it maps the files and reads them
 				// in; monitor() shows that phase from the page cache.
-				e.set(func(s *Status) {
+				e.setFor(r, func(s *Status) {
 					if s.State != Loading {
 						s.Since = store.Now()
 						s.State = Loading
@@ -938,7 +990,7 @@ func (e *Engine) readState(r io.Reader, m store.Model, plan Plan) {
 				})
 				continue
 			}
-			e.set(func(s *Status) {
+			e.setFor(r, func(s *Status) {
 				if s.State != Loading {
 					s.Since = store.Now()
 				}
@@ -956,7 +1008,7 @@ func (e *Engine) readState(r io.Reader, m store.Model, plan Plan) {
 			e.mu.Lock()
 			e.readyAt = time.Now()
 			e.mu.Unlock()
-			e.set(func(s *Status) {
+			e.setFor(r, func(s *Status) {
 				s.State = Ready
 				s.Stage = ""
 				s.Progress = nil
@@ -967,7 +1019,7 @@ func (e *Engine) readState(r io.Reader, m store.Model, plan Plan) {
 				}
 			})
 		case "sleeping":
-			e.set(func(s *Status) { s.Message = "Sleeping" })
+			e.setFor(r, func(s *Status) { s.Message = "Sleeping" })
 		}
 	}
 }
