@@ -94,7 +94,9 @@ func ReadMeta(paths []string, hasMMProj bool) (Meta, *gguf.File, error) {
 	if key, ok := speechArchs[m.Arch]; ok {
 		m.Kind = KindTranscription
 		m.Languages = f.Strings(key)
-		m.Layers = int(f.Uint(".encoder.n_layers") + f.Uint(".decoder.n_layers"))
+		// The keys use the architecture's name with "_" (cohere_transcribe.*).
+		ns := strings.ReplaceAll(m.Arch, "-", "_")
+		m.Layers = int(f.Uint(ns+".encoder.n_layers") + f.Uint(ns+".decoder.n_layers"))
 	}
 	return m, f, nil
 }

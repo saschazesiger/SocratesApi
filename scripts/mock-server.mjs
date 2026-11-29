@@ -12,6 +12,7 @@
  *   node scripts/mock-server.mjs            http://localhost:8090
  *   PORT=9000 node scripts/mock-server.mjs
  *   UPSTREAM=http://host:8080 node scripts/mock-server.mjs   this interface on a real server's /api
+ *   MOCK_MINUTE_MS=1000 node scripts/mock-server.mjs          auto mode's idle minutes pass as seconds
  *
  * The machine it pretends to be: an RTX 3090 (24 GB), 64 GB of RAM and a
  * 2 TB NVMe. State lives in memory; a restart starts at the first-start
@@ -89,12 +90,55 @@ const models = [
     createdAt: now() - 120e3,
     sim: { kvPerToken: 28672, promptTps: 2900, genTps: 71 },
   },
+  {
+    // A speech recognition model (Cohere Transcribe), converted to F16 for CrispASR.
+    id: 'cohere-transcribe-swiss-german-f16', name: 'cohere-transcribe-swiss-german · F16',
+    repo: 'Flurin17/cohere-transcribe-swiss-german', quant: 'F16',
+    files: [{ path: 'cohere-transcribe-swiss-german-f16.gguf', size: 4136507680 }],
+    mmproj: '', mmprojSize: 0, size: 4136507680,
+    state: 'ready', error: '', progress: 1, active: false,
+    meta: { arch: 'cohere-transcribe', kind: 'transcription', languages: ['en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'el', 'ar', 'ja', 'zh', 'vi', 'ko'], layers: 56, params: 2000000000 },
+    settings: { language: 'de' },
+    createdAt: now() - 86400e3,
+    sim: { speech: true, compute: 0.42 * GiB },
+  },
 ];
+
+const isSpeech = (m) => !!m && m.meta.kind === 'transcription';
+const SPEECH_LANGS = ['en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'el', 'ar', 'ja', 'zh', 'vi', 'ko'];
+const CRISPASR = '/opt/crispasr/crispasr';
+
+/* As the server: the setting, else English or German if the model knows them, else the first it knows. */
+function speechLanguage(m) {
+  const langs = m.meta.languages || [];
+  return (m.settings && m.settings.language) || ['en', 'de'].find((l) => langs.includes(l)) || langs[0] || 'en';
+}
+
+/* A speech model has nothing to plan: all of it on the GPU. */
+function speechPlanFor(m, raw = m.settings) {
+  const weights = m.files.reduce((sum, f) => sum + f.size, 0);
+  const lang = (raw && raw.language) || speechLanguage(m);
+  const args = [CRISPASR, '--server', '-m', `/data/models/${m.id}/${m.files[0].path}`, '--host', '127.0.0.1', '--port', '18080', '-l', lang,
+    ...String((raw && raw.extraArgs) || '').split(/\s+/).filter(Boolean)];
+  return {
+    ok: true, error: '', ctx: 0, gpuLayers: m.meta.layers, cpuMoe: 0, args, fits: 'gpu',
+    summary: `Speech recognition: the whole model on the GPU (${(weights / 1e9).toFixed(1)} GB)`,
+    placement: {
+      source: 'estimated', fileBytes: weights,
+      layers: { total: m.meta.layers, gpu: m.meta.layers, expertLayersOnCpu: 0, moe: false },
+      gpu: { weights, kv: 0, compute: Math.round(m.sim.compute || 0.4 * GiB), extra: 0 },
+      ram: { weights: 0, weightsResident: 0, kv: 0, compute: 0 },
+      disk: { weights: 0, lookup: 0 },
+      notes: ['Speech recognition runs in CrispASR: the whole model goes to the GPU, plus a few hundred MB for the audio being transcribed.'],
+    },
+  };
+}
 
 const effective = (m, s = m.settings) => ({ ...DEFAULTS, speculative: m.meta.mtp ? 'mtp' : 'off', vision: !!m.mmproj, ...s });
 
 /* What goes where for a model and its settings: a coarse copy of the server's planner, good enough for the numbers to move. */
 function planFor(m, raw) {
+  if (isSpeech(m)) return speechPlanFor(m, raw);
   const s = effective(m, raw);
   const reserve = s.gpuReserveMb * MiB;
   const weights = m.files.reduce((sum, f) => sum + f.size, 0);
@@ -197,7 +241,7 @@ function argsFor(m, s, ctx, gpuLayers, cpuMoe) {
 
 const engine = {
   state: 'stopped', message: 'No model is loaded', progress: null, stage: '', since: now(), error: '',
-  modelId: '', modelName: '', ctx: 0, slots: 1, restarts: 0, uptimeMs: 0, args: [],
+  modelId: '', modelName: '', kind: '', ctx: 0, slots: 1, restarts: 0, uptimeMs: 0, args: [],
   plan: null, readyAt: 0, run: 0,
 };
 
@@ -207,13 +251,39 @@ function setEngine(fields) {
   pushStatus();
 }
 
+/* CrispASR: no planning, no layers to place; it loads the whole model onto the GPU. */
+async function startSpeech(m, run) {
+  const alive = () => run === engine.run;
+  const p = speechPlanFor(m);
+  setEngine({ state: 'starting', message: 'Starting CrispASR', progress: null, stage: '', error: '', modelId: m.id, modelName: m.name, kind: 'transcription',
+    ctx: 0, slots: 1, args: p.args, plan: p, readyAt: 0 });
+  log(`── socrates: ${p.args.join(' ')}`);
+  await sleep(900);
+  if (!alive()) return;
+  setEngine({ state: 'loading', message: 'Loading the speech model onto the GPU', progress: 0, stage: 'speech' });
+  log(`crispasr: loading ${m.files[0].path} (cohere-transcribe, ${m.meta.layers} layers)`);
+  for (let i = 1; i <= 12 && alive(); i += 1) {
+    await sleep(250);
+    if (alive()) setEngine({ progress: i / 12 });
+  }
+  if (!alive()) return;
+  log('crispasr: server listening on 127.0.0.1:18080');
+  engine.plan.placement = { ...engine.plan.placement, source: 'measured' };
+  setEngine({ state: 'ready', message: 'Ready', progress: null, stage: '', readyAt: now() });
+}
+
 async function startEngine(m, { restart = false } = {}) {
   const run = ++engine.run;
   const alive = () => run === engine.run;
-  const p = planFor(m, m.settings);
+  lastRequestAt = now();
   if (restart) engine.restarts += 1;
   else engine.restarts = 0;
-  setEngine({ state: 'planning', message: 'Planning where the weights go', progress: 0, stage: '', error: '', modelId: m.id, modelName: m.name,
+  if (isSpeech(m)) {
+    startSpeech(m, run);
+    return;
+  }
+  const p = planFor(m, m.settings);
+  setEngine({ state: 'planning', message: 'Planning where the weights go', progress: 0, stage: '', error: '', modelId: m.id, modelName: m.name, kind: '',
     ctx: p.ctx, slots: effective(m).parallel, args: p.args, plan: p, readyAt: 0 });
   log(`socrates: planning ${m.name}`);
   for (let i = 1; i <= 5 && alive(); i += 1) {
@@ -286,8 +356,24 @@ function stopEngine() {
   engine.run += 1;
   log('socrates: stopping llama-server');
   log('srv    operator(): operator(): cleaning up before exit...');
-  setEngine({ state: 'stopped', message: 'No model is loaded', progress: null, stage: '', modelId: '', modelName: '', ctx: 0, args: [], plan: null, readyAt: 0 });
+  setEngine({ state: 'stopped', message: 'No model is loaded', progress: null, stage: '', modelId: '', modelName: '', kind: '', ctx: 0, args: [], plan: null, readyAt: 0 });
 }
+
+/* Auto mode: after idleMinutes without requests the model leaves memory; the next request loads it again. */
+const MINUTE = Number(process.env.MOCK_MINUTE_MS) || 60e3;
+let lastRequestAt = now();
+
+function unloadEngine() {
+  engine.run += 1;
+  log('socrates: no request for a while (auto mode): unloading the model');
+  setEngine({ state: 'unloaded', message: 'Unloaded after a while without requests (auto mode); the next request loads it again.', progress: null, stage: '',
+    ctx: 0, args: [], plan: null, readyAt: 0 });
+}
+
+setInterval(() => {
+  if (!settings.autoMode || !settings.idleMinutes || engine.state !== 'ready' || activity.requests.length) return;
+  if (now() - lastRequestAt >= settings.idleMinutes * MINUTE) unloadEngine();
+}, 1000);
 
 /* ── Live activity ────────────────────────────────────────────────── */
 
@@ -298,6 +384,10 @@ const waiters = new Set();
 
 function whenReady() {
   if (engine.state === 'ready') return Promise.resolve(true);
+  if (engine.state === 'unloaded') {
+    const m = models.find((x) => x.id === engine.modelId);
+    if (m) startEngine(m);
+  }
   if (engine.state === 'stopped' || engine.state === 'error' || engine.state === 'crashed') return Promise.resolve(false);
   return new Promise((done) => waiters.add(done));
 }
@@ -310,6 +400,7 @@ let gate = Promise.resolve();
  */
 async function serve({ source, key, path, promptTokens, cached, reasoning, answer, maxTokens, emit, signal }) {
   const id = `r${++requestSeq}`;
+  lastRequestAt = now();
   const r = { id, source, key, phase: 'queued', promptTokens, promptDone: 0, cachedTokens: cached, generated: 0, tps: 0, startedAt: now() };
   activity.requests.push(r);
   pushStatus();
@@ -390,6 +481,7 @@ async function serve({ source, key, path, promptTokens, cached, reasoning, answe
     throw error;
   } finally {
     activity.requests = activity.requests.filter((x) => x !== r);
+    lastRequestAt = now();
     release();
     pushStatus();
   }
@@ -441,7 +533,9 @@ const keys = [
   { id: 'k2', name: 'home-assistant', prefix: 'sk-soc-c91e', createdAt: now() - 6 * 86400e3, lastUsedAt: now() - 3 * 3600e3, requests: 212, tokensIn: 401233, tokensOut: 38122 },
   { id: 'k3', name: 'laptop scripts', prefix: 'sk-soc-02bd', createdAt: now() - 2 * 86400e3, lastUsedAt: 0, requests: 0, tokensIn: 0, tokensOut: 0 },
 ];
-const settings = { hfToken: '', requireKey: true, modelsDir: '/data/models' };
+const settings = { hfToken: '', requireKey: true, modelsDir: '/data/models', autoMode: false, idleMinutes: 15 };
+const publicSettings = () => ({ hfToken: settings.hfToken ? 'set' : '', requireKey: settings.requireKey, modelsDir: settings.modelsDir,
+  autoMode: settings.autoMode, idleMinutes: settings.idleMinutes });
 
 /* ── Hugging Face ─────────────────────────────────────────────────── */
 
@@ -470,6 +564,8 @@ const hf = [
     quantized: [['bartowski/mistralai_Magistral-Small-2611-GGUF', 33102], ['unsloth/Magistral-Small-2611-GGUF', 28870]] },
   { id: 'meta-llama/Llama-5-8B-Instruct', downloads: 702334, likes: 1980, gguf: false, convertible: true, gated: true, pipeline: 'text-generation', params: 8.0e9, license: 'llama5', baseModel: '',
     quantized: [['bartowski/Meta-Llama-5-8B-Instruct-GGUF', 210443]] },
+  { id: 'Flurin17/cohere-transcribe-swiss-german', downloads: 1630, likes: 21, gguf: false, convertible: true, speech: true, languages: ['gsw', 'de'],
+    pipeline: 'automatic-speech-recognition', params: 2e9, license: 'apache-2.0', baseModel: '', safetensorsBytes: 4131809192, quantized: [] },
   { id: 'research-lab/sparse-mixer-v0', downloads: 120, likes: 3, gguf: false, convertible: false, pipeline: 'text-generation', params: 3e9, license: 'mit', baseModel: '', quantized: [] },
 ];
 
@@ -493,9 +589,11 @@ const BITS = { IQ1_S: 1.6, IQ1_M: 1.8, IQ2_XXS: 2.1, IQ2_XS: 2.3, IQ2_S: 2.5, IQ
 const bitsOf = (q) => BITS[q.toUpperCase().replace(/^UD-/, '')] || 0;
 
 function repoDetails(entry) {
-  const base = { id: entry.id, gated: !!entry.gated, license: entry.license, pipeline: entry.pipeline, params: entry.params, baseModel: entry.baseModel, gguf: entry.gguf };
+  const base = { id: entry.id, gated: !!entry.gated, license: entry.license, pipeline: entry.pipeline, params: entry.params, baseModel: entry.baseModel, gguf: entry.gguf,
+    speech: !!entry.speech, languages: entry.languages || [] };
   if (!entry.gguf) {
-    return { ...base, variants: [], mmproj: [], quantized: entry.quantized.map(([id, downloads]) => ({ id, downloads })), convertible: entry.convertible };
+    return { ...base, variants: [], mmproj: [], quantized: entry.quantized.map(([id, downloads]) => ({ id, downloads })), convertible: entry.convertible,
+      ...(entry.safetensorsBytes ? { safetensorsBytes: entry.safetensorsBytes } : {}) };
   }
   const variants = entry.quants.map(([q, gb]) => {
     const size = Math.round(gb * 1e9);
@@ -581,7 +679,7 @@ setInterval(() => {
       }
     } else {
       m.progress = Math.min(1, m.progress + 0.012);
-      t.file = m.progress < 0.85 ? `${m.id}.f16.gguf` : m.files[0].path;
+      t.file = m.progress < 0.85 || isSpeech(m) ? `${m.id}.f16.gguf` : m.files[0].path;
       if (m.progress >= 1) {
         m.state = 'ready';
         transfers.delete(id);
@@ -596,12 +694,31 @@ setInterval(() => {
 
 setInterval(() => {
   if (engine.state !== 'ready' || activity.requests.length || Math.random() < 0.55) return;
+  if (engine.kind === 'transcription') {
+    transcribe(pick(['opencode', 'home-assistant']));
+    return;
+  }
   const ctrl = new AbortController();
   const promptTokens = Math.round(rand(2400, 9000));
   serve({ source: 'api', key: pick(['opencode', 'opencode', 'home-assistant']), path: '/v1/chat/completions', promptTokens, cached: Math.round(promptTokens * rand(0.4, 0.9)),
     reasoning: '', answer: 'The function returns early when the list is empty, so the caller never sees the error. Moving the check after the loop fixes it.',
     maxTokens: 0, emit: () => {}, signal: ctrl.signal }).catch(() => {});
 }, 20000);
+
+/* A transcription by the speech model: CrispASR reports no tokens, the request just runs a while. */
+async function transcribe(key) {
+  const r = { id: `r${++requestSeq}`, source: 'api', key, phase: 'queued', promptTokens: 0, promptDone: 0, cachedTokens: 0, generated: 0, tps: 0, startedAt: now() };
+  lastRequestAt = now();
+  activity.requests.push(r);
+  pushStatus();
+  const ms = Math.round(rand(1800, 5200));
+  await sleep(ms);
+  activity.requests = activity.requests.filter((x) => x !== r);
+  lastRequestAt = now();
+  log(`crispasr: transcribed ${(ms / 90).toFixed(1)} s of audio in ${(ms / 1000).toFixed(1)} s`);
+  addRequest({ source: 'api', keyName: key, path: '/v1/audio/transcriptions', status: 200, promptTokens: 0, cachedTokens: 0, completionTokens: 0, promptTps: 0, genTps: 0, ms, error: '' });
+  pushStatus();
+}
 
 /* ── Chat answers ─────────────────────────────────────────────────── */
 
@@ -689,7 +806,7 @@ function status() {
   return {
     engine: {
       state: engine.state, message: engine.message, progress: engine.progress, stage: engine.stage, since: engine.since, error: engine.error,
-      modelId: engine.modelId, modelName: engine.modelName, ctx: engine.ctx, slots: engine.slots, restarts: engine.restarts,
+      modelId: engine.modelId, modelName: engine.modelName, kind: engine.kind, ctx: engine.ctx, slots: engine.slots, restarts: engine.restarts,
       uptimeMs: engine.readyAt ? now() - engine.readyAt : 0, args: engine.args, version: 'b6912',
       fits: engine.plan ? engine.plan.fits : '', summary: engine.plan ? engine.plan.summary : '',
     },
@@ -708,16 +825,21 @@ function status() {
       cpu: { name: SYS.cpu.name, threads: SYS.cpu.threads, load: busy ? rand(0.12, 0.2) : rand(0.02, 0.05) },
     },
     downloads: [...transfers].filter(([, t]) => t.phase === 'download').map(([modelId, t]) => ({ modelId, file: t.file, done: Math.round(t.done), total: t.total, bytesPerSec: t.bytesPerSec, state: t.state })),
-    converts: [...transfers].filter(([, t]) => t.state === 'converting').map(([modelId, t]) => {
-      const m = models.find((x) => x.id === modelId);
-      const p = m ? m.progress : 0;
-      const step = t.phase === 'download' ? 1 : p < 0.85 ? 2 : 3;
-      const titles = ['Downloading the full-precision weights', 'Converting to GGUF (f16)', `Quantising to ${m ? m.quant : ''}`];
-      const local = step === 1 ? t.done / t.total : step === 2 ? (p - 0.7) / 0.15 : (p - 0.85) / 0.15;
-      return { modelId, step, steps: 3, title: titles[step - 1], progress: Math.max(0, Math.min(1, local)),
-        message: step === 1 ? `${t.file} · ${(t.done / 1e9).toFixed(1)} of ${(t.total / 1e9).toFixed(1)} GB` : step === 2 ? `Writing ${t.file}` : `Writing ${m ? m.files[0].path : ''}` };
-    }),
+    converts: [...transfers].filter(([, t]) => t.state === 'converting').map(([modelId, t]) => convertOf(modelId, t)),
   };
+}
+
+/* As the server: step n of steps (5, or 4 for a speech model: no quantising), progress over all steps. */
+function convertOf(modelId, t) {
+  const m = models.find((x) => x.id === modelId);
+  const p = m ? m.progress : 0;
+  const speech = isSpeech(m);
+  const steps = speech ? 4 : 5;
+  const step = t.phase === 'download' ? 3 : speech || p < 0.85 ? 4 : 5;
+  const titles = ['Checking', 'Preparing the converter', 'Downloading the original weights', 'Converting to GGUF', `Quantising to ${m ? m.quant : ''}`];
+  const local = step === 3 ? t.done / t.total : step === 4 ? (p - 0.7) / (speech ? 0.3 : 0.15) : (p - 0.85) / 0.15;
+  return { modelId, step, steps, title: titles[step - 1], progress: (step - 1 + Math.max(0, Math.min(1, local))) / steps,
+    message: step === 3 ? `${t.file} · ${(t.done / 1e9).toFixed(1)} of ${(t.total / 1e9).toFixed(1)} GB` : step === 4 ? `Writing a 16-bit GGUF${speech ? ' for CrispASR' : ''}` : `Writing ${m ? m.files[0].path : ''}` };
 }
 
 /* ── HTTP ─────────────────────────────────────────────────────────── */
@@ -848,7 +970,9 @@ route('GET', '/api/logs', (req, res) => json(res, 200, { lines: logLines.slice(-
 
 const publicModel = (m) => {
   const { sim, mmprojSize, failAfter, convertBytes, ...rest } = m;
-  return { ...rest, active: m.id === engine.modelId };
+  // A conversion's progress, as the server's, is over all its steps.
+  const t = m.state === 'converting' && transfers.get(m.id);
+  return { ...rest, active: m.id === engine.modelId, ...(t ? { progress: convertOf(m.id, t).progress } : {}) };
 };
 route('GET', '/api/models', (req, res) => json(res, 200, { models: models.map(publicModel), activeId: engine.modelId, dataDir: settings.modelsDir,
   freeBytes: status().system.disk.free }));
@@ -883,6 +1007,23 @@ route('POST', '/api/models/convert', async (req, res) => {
   const b = await body(req);
   const entry = findRepo(b.repo || '');
   if (!entry || entry.gguf || !entry.convertible) return fail(res, 400, 'This repository cannot be converted.');
+  if (entry.speech) {
+    // A speech model: one 16-bit GGUF for CrispASR, 4 steps.
+    if (b.quant && b.quant !== 'F16') return fail(res, 400, 'A speech recognition model is converted to F16 only.');
+    const id = slug(`${entry.id.split('/')[1]}-f16`);
+    if (models.some((m) => m.id === id)) return fail(res, 409, 'This model is already installed.');
+    const size = Math.round(entry.safetensorsBytes * 1.001);
+    const m = {
+      id, name: (b.name || '').trim() || `${entry.id.split('/')[1]} · F16`, repo: entry.id, quant: 'F16',
+      files: [{ path: `${id}.gguf`, size }], mmproj: '', mmprojSize: 0, size, state: 'converting', error: '', progress: 0, active: false,
+      meta: { arch: 'cohere-transcribe', kind: 'transcription', languages: SPEECH_LANGS, layers: 56, params: entry.params },
+      settings: {}, createdAt: now(), convertBytes: entry.safetensorsBytes, sim: { speech: true, compute: 0.42 * GiB },
+    };
+    models.push(m);
+    startTransfer(m, { convert: true });
+    change('models');
+    return json(res, 200, publicModel(m));
+  }
   const quant = b.quant || 'Q4_K_M';
   const bits = { Q4_K_M: 4.85, Q5_K_M: 5.7, Q6_K: 6.6, Q8_0: 8.5 }[quant] || 4.85;
   const size = Math.round((entry.params * bits) / 8);
@@ -987,6 +1128,7 @@ route('POST', '/api/chat', async (req, res) => {
   const messages = Array.isArray(b.messages) ? b.messages : [];
   if (!messages.length) return fail(res, 400, 'Send at least one message.');
   if (engine.state === 'stopped') return fail(res, 409, 'No model is loaded. Activate one on the Models page.');
+  if (engine.kind === 'transcription') return fail(res, 409, `The active model (${engine.modelName}) is a speech recognition model: it answers /v1/audio/transcriptions only. Activate a language model on the Models page.`);
   const chars = messages.reduce((n, m) => n + String(m.content || '').length, 0);
   const promptTokens = 148 + Math.round(chars / 3.6);
   const cached = messages.length > 2 ? Math.max(0, promptTokens - Math.round(String(messages[messages.length - 1].content || '').length / 3.6) - 12) : 0;
@@ -1051,16 +1193,31 @@ route('DELETE', '/api/keys/([\\w-]+)', (req, res, id) => {
   json(res, 200, {});
 });
 route('GET', '/api/requests', (req, res) => json(res, 200, { requests }));
-route('GET', '/api/settings', (req, res) => json(res, 200, { hfToken: settings.hfToken ? 'set' : '', requireKey: settings.requireKey, modelsDir: settings.modelsDir }));
+route('GET', '/api/settings', (req, res) => json(res, 200, publicSettings()));
 route('PUT', '/api/settings', async (req, res) => {
   const b = await body(req);
   if (typeof b.hfToken === 'string') {
     if (b.hfToken && !/^hf_\w{8,}$/.test(b.hfToken)) return fail(res, 400, 'A Hugging Face token starts with hf_.', { hfToken: 'A Hugging Face token starts with hf_.' });
     settings.hfToken = b.hfToken;
   }
+  if (b.idleMinutes !== undefined && (!Number.isInteger(b.idleMinutes) || b.idleMinutes < 0 || b.idleMinutes > 10080)) {
+    const msg = 'Use 0 (never unload) up to 10 080 minutes (a week).';
+    return fail(res, 400, msg, { idleMinutes: msg });
+  }
   if (typeof b.requireKey === 'boolean') settings.requireKey = b.requireKey;
+  if (Number.isInteger(b.idleMinutes)) settings.idleMinutes = b.idleMinutes;
+  if (typeof b.autoMode === 'boolean') {
+    const was = settings.autoMode;
+    settings.autoMode = b.autoMode;
+    if (b.autoMode && !was) lastRequestAt = now(); // the idle time counts from now
+    if (!b.autoMode && was && engine.state === 'unloaded') {
+      // Without auto mode the active model stays loaded.
+      const m = models.find((x) => x.id === engine.modelId);
+      if (m) startEngine(m);
+    }
+  }
   change('settings');
-  json(res, 200, { hfToken: settings.hfToken ? 'set' : '', requireKey: settings.requireKey, modelsDir: settings.modelsDir });
+  json(res, 200, publicSettings());
 });
 
 /*

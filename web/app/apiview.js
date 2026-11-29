@@ -4,14 +4,15 @@
  * OpenAI Python SDK, curl, Claude Code), the endpoints with an example
  * each, the API keys (create shows the secret once, revoke asks first),
  * the latest requests live, and the settings: the Hugging Face token and
- * whether a key is required. The admin password and remote access are on
- * the Settings page.
+ * whether a key is required. The admin password, remote access and auto
+ * mode are on the Settings page. A speech recognition model gets the
+ * examples of /v1/audio/transcriptions instead of the chat clients.
  */
 import * as api from './api.js';
 import { ctx } from './main.js';
 import {
   $, M, esc, icon, head, chip, busyButton, alertHtml, switchHtml, empty, toast, toastError, showFieldErrors, clearErrors,
-  copyField, copyButton, num, tps, dur, ago, clock, day, isoTime,
+  copyField, copyButton, isSpeech, num, tps, dur, ago, clock, day, isoTime,
 } from './ui.js';
 
 const DS = window.DS;
@@ -24,12 +25,58 @@ function origin(baseUrl) {
   return String(baseUrl || '').replace(/\/v1\/?$/, '');
 }
 
+/** The active model as /api/models has it, or null. */
+function activeModel(d) {
+  const id = ctx.status && ctx.status.engine.modelId;
+  return (d.models || []).find((x) => x.id === id) || null;
+}
+
+const activeSpeech = (d) => isSpeech((ctx.status && ctx.status.engine) || null) || isSpeech(activeModel(d));
+
+/** The speech model requests can use: the active one, or with auto mode any ready one (the active first). */
+function speechModel(d) {
+  if (activeSpeech(d)) return activeModel(d) || { id: ctx.status.engine.modelId };
+  if (!d.settings.autoMode) return null;
+  return (d.models || []).find((m) => m.state === 'ready' && isSpeech(m)) || null;
+}
+
+/** The language of the examples: the model's setting, else German or English if it knows them. */
+function speechLang(m) {
+  const langs = (m.meta && m.meta.languages) || [];
+  return (m.settings && m.settings.language) || ['de', 'en'].find((l) => langs.includes(l)) || langs[0] || 'en';
+}
+
+function speechSnippets(base, m) {
+  const lang = speechLang(m);
+  return [
+    ['speech-curl', 'Transcribe · curl', 'sh', `curl ${base}/audio/transcriptions \\
+  -H "Authorization: Bearer $SOCRATES_API_KEY" \\
+  -F file=@recording.wav \\
+  -F model=${m.id} \\
+  -F language=${lang}`],
+    ['speech-python', 'Transcribe · Python', 'python', `import os
+from openai import OpenAI
+
+client = OpenAI(base_url="${base}", api_key=os.environ["SOCRATES_API_KEY"])
+
+with open("recording.wav", "rb") as audio:
+    text = client.audio.transcriptions.create(model="${m.id}", file=audio, language="${lang}")
+print(text.text)`],
+  ];
+}
+
 function snippets(d) {
   const base = d.baseUrl;
   const e = (ctx.status && ctx.status.engine) || {};
-  const id = e.modelId || 'MODEL_ID';
-  const name = e.modelName || 'Socrates model';
-  const vision = (e.args || []).includes('--mmproj');
+  const speech = speechModel(d);
+  // A speech model cannot chat: its examples only, unless auto mode lets requests reach a language model too.
+  if (speech && activeSpeech(d) && !d.settings.autoMode) return speechSnippets(base, speech);
+  // The chat clients need a language model: the active one, or with auto mode a ready one requests can load.
+  const chat = !activeSpeech(d) && e.modelId ? { id: e.modelId, name: e.modelName }
+    : (d.models || []).find((m) => d.settings.autoMode && m.state === 'ready' && !isSpeech(m)) || { id: 'MODEL_ID', name: 'Socrates model' };
+  const id = chat.id;
+  const name = chat.name;
+  const vision = chat.id === e.modelId && (e.args || []).includes('--mmproj');
   return [
     ['opencode', 'opencode.json', 'json', JSON.stringify({
       $schema: 'https://opencode.ai/config.json',
@@ -72,12 +119,13 @@ export ANTHROPIC_AUTH_TOKEN="$SOCRATES_API_KEY"
 export ANTHROPIC_MODEL="${id}"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="${id}"
 claude`],
+    ...(speech ? speechSnippets(base, speech) : []),
   ];
 }
 
 function snippetsHtml(d) {
   const list = snippets(d);
-  const key = `snip-${((ctx.status && ctx.status.engine.modelId) || 'none')}-${d.baseUrl}`;
+  const key = `snip-${((ctx.status && ctx.status.engine.modelId) || 'none')}-${d.baseUrl}-${list.map(([id]) => id).join('.')}`;
   return `<figure class="ds-code" data-ds-code data-ds-key="${esc(key)}">` +
     '<div class="ds-code__head ds-sm">' +
       `<div class="ds-tabs ds-tabs--flush" role="tablist" aria-label="Client">${list.map(([id, label], i) =>
@@ -95,24 +143,36 @@ function snippetsHtml(d) {
 
 /* ── Endpoints ────────────────────────────────────────────────────── */
 
+/*
+ * Each endpoint: method, path, title, text, example, and why it does not work now ('' when it does) with what to do,
+ * in the words of the alert under it.
+ */
 function endpoints(d) {
   const base = d.baseUrl;
   const e = (ctx.status && ctx.status.engine) || {};
   const id = e.modelId || 'MODEL_ID';
   const auth = `-H "Authorization: Bearer ${KEY}"`;
+  const auto = !!d.settings.autoMode;
+  // Without auto mode a speech model is all the API has: the text endpoints wait for a language model.
+  const text = activeSpeech(d) && !auto ? ['needs a language model', 'Not available now: the active model is a speech recognition model. Activate a language model on the <a href="#/models">Models page</a>, or turn on auto mode in <a href="#/settings">Settings</a>.'] : ['', ''];
+  const speech = speechModel(d);
+  const embed = embeddingModel(d) ? ['', ''] : ['needs an embedding model', 'Not available now: the active model is no embedding model. Activate one (for example nomic-embed) on the <a href="#/models">Models page</a>.'];
   return [
     ['POST', '/v1/chat/completions', 'OpenAI chat', 'Chat in the OpenAI format: streaming, tools (function calling), images for vision models and the thinking as reasoning_content. What almost every client uses.',
-      `curl ${base}/chat/completions ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "messages": [{"role": "user", "content": "Hi"}]}'`],
+      `curl ${base}/chat/completions ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "messages": [{"role": "user", "content": "Hi"}]}'`, ...text],
     ['POST', '/v1/completions', 'OpenAI completion', 'Continues a plain text prompt, without a chat template.',
-      `curl ${base}/completions ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "prompt": "Once upon a time", "max_tokens": 64}'`],
-    ['GET', '/v1/models', 'Models', 'The model this server runs, in the OpenAI format. Clients use it to find the model id.',
+      `curl ${base}/completions ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "prompt": "Once upon a time", "max_tokens": 64}'`, ...text],
+    ['GET', '/v1/models', 'Models', auto ? 'All ready models, in the OpenAI format: with auto mode a request chooses one by its id.' : 'The model this server runs, in the OpenAI format. Clients use it to find the model id.',
       `curl ${base}/models ${auth}`],
+    ['POST', '/v1/audio/transcriptions', 'Transcription', 'Speech to text in the OpenAI format: a multipart form with file, model, language and response_format (json, text, srt, vtt, verbose_json).',
+      `curl ${base}/audio/transcriptions ${auth} \\\n  -F file=@recording.wav -F model=${speech ? speech.id : 'MODEL_ID'} -F language=${speech ? speechLang(speech) : 'en'}`,
+      ...(speech ? ['', ''] : ['needs a speech recognition model', `Not available now: ${auto ? 'no speech recognition model is installed' : 'the active model is no speech recognition model'}. Add one (for example Flurin17/cohere-transcribe-swiss-german) on the <a href="#/models/add">Add a model</a> page${auto ? '' : ', then activate it or turn on auto mode in <a href="#/settings">Settings</a>'}.`])],
     ['POST', '/v1/embeddings', 'Embeddings', 'Vectors for texts, for search and RAG. Works only while an embedding model is the active model.',
-      `curl ${base}/embeddings ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "input": "The quick brown fox"}'`, embeddingModel(d) ? '' : 'needs an embedding model'],
+      `curl ${base}/embeddings ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "input": "The quick brown fox"}'`, ...embed],
     ['POST', '/v1/messages', 'Anthropic messages', 'Chat in the Anthropic Messages format with streaming, tools and thinking: for Claude Code and the Anthropic SDKs.',
-      `curl ${base}/messages \\\n  -H "x-api-key: ${KEY}" -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "max_tokens": 512, "messages": [{"role": "user", "content": "Hi"}]}'`],
+      `curl ${base}/messages \\\n  -H "x-api-key: ${KEY}" -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "max_tokens": 512, "messages": [{"role": "user", "content": "Hi"}]}'`, ...text],
     ['POST', '/v1/messages/count_tokens', 'Count tokens', 'Counts the tokens of an Anthropic request without running it.',
-      `curl ${base}/messages/count_tokens \\\n  -H "x-api-key: ${KEY}" -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "messages": [{"role": "user", "content": "Hi"}]}'`],
+      `curl ${base}/messages/count_tokens \\\n  -H "x-api-key: ${KEY}" -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${id}", "messages": [{"role": "user", "content": "Hi"}]}'`, ...text],
     ['GET', '/health', 'Health', 'Whether the model is ready: 200 when it is, 503 while it loads. Needs no key; for monitoring and load balancers.',
       `curl ${origin(base)}/health`],
   ];
@@ -120,20 +180,22 @@ function endpoints(d) {
 
 /** Whether the active model makes embeddings (meta.embedding of /api/models). */
 function embeddingModel(d) {
-  const id = ctx.status && ctx.status.engine.modelId;
-  const m = (d.models || []).find((x) => x.id === id);
+  const m = activeModel(d);
   return !!(m && m.meta && m.meta.embedding);
 }
 
+/** What decides which endpoints work and what the examples say: they are drawn again when it changes. */
+const endpointsKey = (d) => endpoints(d).map((x) => `${x[4]}|${x[5] || ''}`).join(';') + `|${d.settings.autoMode}`;
+
 function endpointsHtml(d) {
-  return `<div class="ds-disclosure-list">${endpoints(d).map(([method, path, title, text, curl, missing], i) => {
+  return `<div class="ds-disclosure-list">${endpoints(d).map(([method, path, title, text, curl, missing, why], i) => {
     // An endpoint the active model cannot serve stays listed, quiet, with the reason in words.
     const wrap = (html) => (missing ? `<span class="ds-muted">${html}</span>` : html);
     return `<details class="ds-collapsible ds-disclosure ds-disclosure--row" data-ds-key="ep-${i}">` +
       `<summary><span class="ds-disclosure__title">${wrap(`<code>${method}</code> <code>${esc(path)}</code>`)}</span>` +
       `<span class="ds-disclosure__meta">${missing ? `${icon('ban', 16)} ${esc(title)}: ${esc(missing)}` : esc(title)}</span>${icon('chevronDown', 20, 'ds-chevron')}</summary>` +
       `<div class="ds-disclosure__body ds-stack"><p>${esc(text)}</p>` +
-      (missing ? alertHtml('', '', `Not available now: the active model is no embedding model. Activate one (for example nomic-embed) on the <a href="#/models">Models page</a>.`) : '') +
+      (missing ? alertHtml('', '', why) : '') +
       `<div class="ds-field__row ds-field__row--top"><pre class="ds-code-block ds-code-block--wrap so-grow" id="ep-curl-${i}" tabindex="0" aria-label="Example: ${esc(path)}"><code>${esc(curl)}</code></pre>${copyButton(`ep-curl-${i}`, `the example of ${path}`)}</div>` +
       '</div></details>';
   }).join('')}</div>`;
@@ -198,9 +260,11 @@ function tokenHtml(s) {
 function quickHtml(d) {
   const e = (ctx.status && ctx.status.engine) || {};
   return copyField('base-url', 'Base URL', d.baseUrl, 'For OpenAI-compatible clients. Anthropic clients take it without /v1.') +
-    (e.modelId
-      ? copyField('model-id', 'Model', e.modelId, `${esc(e.modelName)}, the active model. Requests always go to it.`)
-      : alertHtml('warning', 'No model is active', 'The API answers once you activate a model on the <a href="#/models">Models page</a>.')) +
+    (d.settings.autoMode
+      ? `<p class="ds-meta">${icon('repeat', 16)}Auto mode is on: each request chooses its model by <code>model</code> (id, name or Hugging Face repository); <code>GET /v1/models</code> lists them. ${e.modelId ? `Active now: ${esc(e.modelName)}${e.state === 'unloaded' ? ', unloaded until the next request' : ''}.` : ''}</p>`
+      : e.modelId
+        ? copyField('model-id', 'Model', e.modelId, `${esc(e.modelName)}, the active model. Requests always go to it.${activeSpeech(d) ? ' A speech recognition model: it answers <code>/v1/audio/transcriptions</code> only.' : ''}`)
+        : alertHtml('warning', 'No model is active', 'The API answers once you activate a model on the <a href="#/models">Models page</a>, or turn on auto mode in <a href="#/settings">Settings</a>.')) +
     (d.settings.requireKey
       ? `<p class="ds-meta">${icon('lock', 16)}Every request needs an API key: <code>Authorization: Bearer sk-soc-...</code> (Anthropic clients: <code>x-api-key</code>).</p>`
       : alertHtml('warning', 'The API is open', 'Anyone on the local network who can reach this server can use the model without a key; through the Cloudflare tunnel a key is always needed. Turn on "Require an API key" below if that is not what you want.'));
@@ -209,7 +273,11 @@ function quickHtml(d) {
 /* ── The view ─────────────────────────────────────────────────────── */
 
 let shownModel = null;
-let shownEmbedding = false;
+let shownState = '';
+let shownEndpoints = '';
+let shownSnippets = '';
+
+const snippetsKey = (d) => snippets(d).map(([id, , , code]) => `${id}:${code}`).join(';');
 
 export default {
   title: 'API',
@@ -222,7 +290,9 @@ export default {
 
   html(d) {
     shownModel = ctx.status ? ctx.status.engine.modelId : '';
-    shownEmbedding = embeddingModel(d);
+    shownState = ctx.status ? ctx.status.engine.state : '';
+    shownEndpoints = endpointsKey(d);
+    shownSnippets = snippetsKey(d);
     return head('API', 'Use the active model from your apps, through an OpenAI- and an Anthropic-compatible API.') +
       '<div class="ds-grid-2">' +
         `<section class="ds-card" aria-labelledby="quick-title"><h2 class="ds-card__title" id="quick-title">Quick start</h2><div class="ds-stack" id="quick">${quickHtml(d)}</div></section>` +
@@ -251,9 +321,13 @@ export default {
   update(d) {
     const page = ctx.page;
     DS.dom.morphHtml($('#quick', page), quickHtml(d));
-    if (embeddingModel(d) !== shownEmbedding) {
-      shownEmbedding = embeddingModel(d);
+    if (endpointsKey(d) !== shownEndpoints) {
+      shownEndpoints = endpointsKey(d);
       DS.dom.morphHtml($('#endpoints', page), endpointsHtml(d));
+    }
+    if (snippetsKey(d) !== shownSnippets) {
+      shownSnippets = snippetsKey(d);
+      DS.dom.morphHtml($('#snippets', page), snippetsHtml(d));
     }
     const keys = $('#keys', page);
     M.flip(keys, (morph) => DS.dom.morphHtml(keys, keysHtml(d), morph), { live: true });
@@ -267,9 +341,17 @@ export default {
 
   status(s) {
     // The model's id is in the snippets and examples: draw them again when another model becomes active.
-    if (!ctx.data || s.engine.modelId === shownModel) return;
+    if (!ctx.data) return;
+    if (s.engine.modelId === shownModel) {
+      // Auto mode unloaded it or loads it again: the quick start says so.
+      if ((s.engine.state === 'unloaded') !== (shownState === 'unloaded')) DS.dom.morphHtml($('#quick', ctx.page), quickHtml(ctx.data));
+      shownState = s.engine.state;
+      return;
+    }
+    shownState = s.engine.state;
     shownModel = s.engine.modelId;
-    shownEmbedding = embeddingModel(ctx.data);
+    shownEndpoints = endpointsKey(ctx.data);
+    shownSnippets = snippetsKey(ctx.data);
     const page = ctx.page;
     DS.dom.morphHtml($('#quick', page), quickHtml(ctx.data));
     DS.dom.morphHtml($('#snippets', page), snippetsHtml(ctx.data));

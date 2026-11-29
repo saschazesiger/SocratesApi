@@ -272,6 +272,9 @@ export function engineState(engine) {
       return ['error', 'Error', 'alertCircle'];
     case 'crashed':
       return ['error', 'Crashed', 'alertCircle'];
+    case 'unloaded':
+      // Auto mode took it out of memory: nothing is wrong, the next request loads it again.
+      return ['', 'Unloaded', 'moon'];
     default:
       return ['', e.modelId ? 'Stopped' : 'No model', 'stopCircle'];
   }
@@ -280,6 +283,36 @@ export function engineState(engine) {
 export function engineChip(engine) {
   const [kind, label, glyph] = engineState(engine);
   return chip(kind, label, glyph);
+}
+
+/** Whether a model (meta.kind) or the engine (kind) is a speech recognition model, run by CrispASR. */
+export const isSpeech = (model) => !!model && (model.kind === 'transcription' || (!!model.meta && model.meta.kind === 'transcription'));
+
+let languageNames = null;
+try {
+  languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
+} catch (error) {
+  // An old browser: the codes stay as they are.
+}
+
+/* What some browsers' language data lacks, for the speech models Socrates knows. */
+const LANGUAGES = { gsw: 'Swiss German' };
+
+/** A language's English name from its ISO code: "de" → "German", "gsw" → "Swiss German". */
+export function languageName(code) {
+  try {
+    const name = languageNames ? languageNames.of(code) : '';
+    return name && name !== code ? name : LANGUAGES[code] || code;
+  } catch (error) {
+    return LANGUAGES[code] || code;
+  }
+}
+
+/** A list of languages, short: the names of up to three, else the first codes and how many more. */
+export function languagesText(list) {
+  const codes = (list || []).filter(Boolean);
+  if (codes.length <= 3) return codes.map(languageName).join(', ');
+  return `${codes.slice(0, 4).join(', ')} +${codes.length - 4}`;
 }
 
 /** Whether the engine works towards ready. */

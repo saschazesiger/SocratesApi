@@ -4,12 +4,14 @@
  * restarts the engine when the model is active. "Preview placement" asks
  * the planner what the unsaved settings would put where, without loading
  * anything, and shows it with the same memory bars as the active model.
+ * A speech recognition model (CrispASR) has only its default language and
+ * extra flags; none of llama.cpp's settings apply to it.
  */
 import * as api from './api.js';
 import { ctx } from './main.js';
 import {
   $, $$, M, esc, icon, head, chip, busyButton, alertHtml, switchHtml, toast, toastError, showFieldErrors, clearErrors,
-  num, mem, size, plural,
+  isSpeech, languageName, num, mem, size, plural,
 } from './ui.js';
 import { placementHtml, othersOf, FITS, SPEED } from './placement.js';
 import { tags, parts } from './models.js';
@@ -79,6 +81,34 @@ const FIELDS = [
     hint: () => 'As on a command line. They come last, so they win over what Socrates sets. A wrong flag keeps the engine from starting: the engine log says why.' },
 ];
 
+/* A speech model: the language when a request names none, and CrispASR's own flags. */
+const SPEECH_GROUPS = [
+  ['speech', 'Speech recognition', 'Runs in CrispASR, all on the GPU. Requests send audio to <code>/v1/audio/transcriptions</code>; this model cannot chat.'],
+  ['advanced', 'Advanced', ''],
+];
+
+/* As the server picks it: the setting, else English or German if the model knows them, else the first it knows. */
+function speechLanguage(m) {
+  const langs = m.meta.languages || [];
+  return ['en', 'de'].find((l) => langs.includes(l)) || langs[0] || 'en';
+}
+
+const SPEECH_FIELDS = [
+  { key: 'language', group: 'speech', kind: 'select', label: 'Language when a request names none', def: speechLanguage,
+    options: (m) => {
+      const langs = [...(m.meta.languages || [])];
+      const current = (m.settings || {}).language;
+      if (current && !langs.includes(current)) langs.push(current);
+      return langs.map((code) => [code, `${languageName(code)} (${code})`]);
+    },
+    hint: () => 'A request can name its own with <code>language</code>. Swiss German models write Standard German: choose German (de).' },
+  { key: 'extraArgs', group: 'advanced', kind: 'text', label: 'More crispasr flags',
+    hint: () => 'As on a command line. They come last, so they win over what Socrates sets. A wrong flag keeps the engine from starting: the engine log says why.' },
+];
+
+const fieldsOf = (m) => (isSpeech(m) ? SPEECH_FIELDS : FIELDS);
+const groupsOf = (m) => (isSpeech(m) ? SPEECH_GROUPS : GROUPS);
+
 const CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144];
 
 const shown = (f, m) => !f.show || f.show(m);
@@ -114,9 +144,10 @@ function fieldHtml(f, m) {
         (f.unit ? `<div class="ds-input-group">${input}<span class="ds-input-group__suffix" aria-hidden="true">${esc(f.unit)}</span></div>` : input) + hintHtml + '</div>';
     }
     case 'select': {
-      const current = value ?? defOf(f, m);
+      const current = value || defOf(f, m);
+      const options = typeof f.options === 'function' ? f.options(m) : f.options;
       return `<div class="ds-field"><label class="ds-field__label" for="${id}">${esc(f.label)}</label>` +
-        `<select class="ds-input" id="${id}" name="${f.key}" data-field="${f.key}"${hintAttr}>${f.options.map(([v, text]) => `<option value="${v}"${v === current ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>` +
+        `<select class="ds-input" id="${id}" name="${f.key}" data-field="${f.key}"${hintAttr}>${options.map(([v, text]) => `<option value="${v}"${v === current ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>` +
         hintHtml + '</div>';
     }
     case 'radios': {
@@ -134,7 +165,7 @@ function fieldHtml(f, m) {
 }
 
 function groupHtml([key, title, lead], m) {
-  const fields = FIELDS.filter((f) => f.group === key && shown(f, m));
+  const fields = fieldsOf(m).filter((f) => f.group === key && shown(f, m));
   const plain = fields.filter((f) => !f.sampling);
   const sampling = fields.filter((f) => f.sampling);
   const numbers = plain.filter((f) => ['number', 'auto', 'select', 'context'].includes(f.kind));
@@ -153,7 +184,7 @@ function formHtml(m) {
     '<section class="ds-card" aria-labelledby="group-general"><h2 class="ds-card__title" id="group-general">Name</h2>' +
       '<div class="ds-field"><label class="ds-field__label ds-sr" for="set-name">Name</label>' +
       `<input class="ds-input" id="set-name" name="name" data-field="name" autocomplete="off" maxlength="80" value="${esc(m.name)}"></div></section>` +
-    GROUPS.map((g) => groupHtml(g, m)).join('') +
+    groupsOf(m).map((g) => groupHtml(g, m)).join('') +
     '</form>';
 }
 
@@ -163,7 +194,7 @@ function formHtml(m) {
 function collect(m) {
   const form = $('#settings-form');
   const out = {};
-  for (const f of FIELDS) {
+  for (const f of fieldsOf(m)) {
     if (!shown(f, m)) continue;
     if (f.kind === 'radios') {
       const checked = $(`input[name="${f.key}"]:checked`, form);
@@ -225,18 +256,19 @@ function settle(m) {
 /* ── The preview ──────────────────────────────────────────────────── */
 
 function planHtml(plan) {
+  const m = state.model;
+  const speech = isSpeech(m);
   if (!plan) {
-    return `<p class="ds-muted">${icon('info', 16)} Shows where the weights, the context and the buffers would go with the settings on this page, and whether it fits. Nothing is loaded.</p>`;
+    return `<p class="ds-muted">${icon('info', 16)} ${speech ? 'Shows how much of the GPU this model would take, and whether it fits.' : 'Shows where the weights, the context and the buffers would go with the settings on this page, and whether it fits.'} Nothing is loaded.</p>`;
   }
   if (plan.failed) return alertHtml('error', 'The planner did not answer', esc(plan.failed));
-  const m = state.model;
   const [kind, label, glyph] = FITS[plan.fits] || FITS.no;
   const s = ctx.status || {};
   return '<div class="ds-stack">' +
     `<div class="ds-cluster">${chip(kind, label, glyph)}${plan.tokensPerSecondHint ? chip('', SPEED[plan.tokensPerSecondHint] || plan.tokensPerSecondHint, 'zap') : ''}</div>` +
     (plan.ok ? `<p>${esc(plan.summary)}</p>` : alertHtml('error', 'This does not fit', esc(plan.error || plan.summary))) +
     '<ul class="ds-kv-list">' +
-      `<li><span>Context</span><strong>${num(plan.ctx)} tokens</strong></li>` +
+      (speech ? '' : `<li><span>Context</span><strong>${num(plan.ctx)} tokens</strong></li>`) +
       `<li><span>Layers on the GPU</span><strong>${num(plan.placement ? plan.placement.layers.gpu : Math.min(plan.gpuLayers, m.meta.layers))} of ${num(m.meta.layers)}</strong></li>` +
       (m.meta.moe ? `<li><span>Experts in RAM</span><strong>${plan.cpuMoe ? plural(plan.cpuMoe, 'layer') : 'none'}</strong></li>` : '') +
     '</ul>' +
@@ -244,7 +276,7 @@ function planHtml(plan) {
     (plan.placement && plan.placement.notes && plan.placement.notes.length ? `<ul class="ds-plain-list ds-muted">${plan.placement.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : '') +
     (plan.args && plan.args.length
       ? `<details class="ds-collapsible ds-disclosure"><summary>Command line${icon('chevronDown', 20, 'ds-chevron')}</summary><div class="ds-disclosure__body">` +
-        `<pre class="ds-code-block ds-code-block--wrap" tabindex="0" aria-label="The planned command line"><code>${esc(`llama-server ${plan.args.join(' ')}`)}</code></pre></div></details>`
+        `<pre class="ds-code-block ds-code-block--wrap" tabindex="0" aria-label="The planned command line"><code>${esc(speech ? plan.args.join(' ') : `llama-server ${plan.args.join(' ')}`)}</code></pre></div></details>`
       : '') +
     '</div>';
 }
@@ -298,7 +330,9 @@ const view = {
     const m = d.model;
     state.plan = null;
     state.model = m;
-    const facts = [esc(m.repo), esc(m.quant), size(m.size), `${num(m.meta.layers)} layers`, `trained for ${num(m.meta.ctxTrain)} tokens`];
+    const facts = isSpeech(m)
+      ? [esc(m.repo), esc(m.quant), size(m.size), 'runs in CrispASR']
+      : [esc(m.repo), esc(m.quant), size(m.size), `${num(m.meta.layers)} layers`, `trained for ${num(m.meta.ctxTrain)} tokens`];
     return head(`Settings of ${m.name}`, `${parts(facts)} ${tags(m)}`, '', { href: '#/models', label: 'Models' }) +
       (isActive(m) ? alertHtml('', '', 'This model is active. Saving restarts the engine with the new settings; requests that run at that moment are cut off.') : '') +
       '<div class="ds-split ds-split--stretch so-settings">' +

@@ -94,6 +94,7 @@ type Engine struct {
 	logs       []string
 	restartReq bool
 	parked     bool // auto mode unloaded the active model
+	port       int  // of the running server (pickPort)
 
 	childProgress float64 // llama.cpp's own loading progress
 	readStart     time.Time
@@ -297,7 +298,44 @@ func (e *Engine) Ready() bool {
 }
 
 // BaseURL is where llama-server listens.
-func (e *Engine) BaseURL() string { return "http://127.0.0.1:" + strconv.Itoa(e.cfg.Port) }
+func (e *Engine) BaseURL() string {
+	e.mu.Lock()
+	port := e.port
+	e.mu.Unlock()
+	if port == 0 {
+		port = e.cfg.Port
+	}
+	return "http://127.0.0.1:" + strconv.Itoa(port)
+}
+
+// pickPort chooses the port of the next server: the configured one, or the
+// next free one after it. A server that just stopped leaves its port in
+// TIME_WAIT for a minute, and neither llama-server nor CrispASR can bind it
+// then; a switch of models must not wait for that.
+func (e *Engine) pickPort() int {
+	port := e.cfg.Port
+	for p := e.cfg.Port; p < e.cfg.Port+64; p++ {
+		if portFree(p) {
+			port = p
+			break
+		}
+	}
+	e.mu.Lock()
+	e.port = port
+	e.mu.Unlock()
+	return port
+}
+
+// portFree binds 127.0.0.1:port as the servers do, without SO_REUSEADDR
+// (Go's own listeners set it and would not notice TIME_WAIT).
+func portFree(port int) bool {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return true
+	}
+	defer syscall.Close(fd)
+	return syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}) == nil
+}
 
 // WaitReady blocks until the engine is ready, the context ends, or no model
 // is active (then it returns an error at once).
@@ -641,7 +679,8 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	}
 	s := settings.withDefaults(meta)
 	args := append([]string{}, plan.Args...)
-	args = append(args, serverArgs(m, s, meta, mmproj, e.cfg.Port)...)
+	port := e.pickPort()
+	args = append(args, serverArgs(m, s, meta, mmproj, port)...)
 	extra, _ := SplitArgs(s.ExtraArgs)
 	args = append(args, extra...)
 
@@ -665,7 +704,7 @@ func (e *Engine) runModel(ctx context.Context, m store.Model) {
 	cmd := exec.Command(e.cfg.ServerBin, args...)
 	// Child mode makes llama-server report its loading progress and memory
 	// as JSON lines on stdout; logs go to stderr.
-	cmd.Env = append(os.Environ(), "LLAMA_SERVER_ROUTER_PORT="+strconv.Itoa(e.cfg.Port), "LLAMA_ARG_LOG_COLORS=off")
+	cmd.Env = append(os.Environ(), "LLAMA_SERVER_ROUTER_PORT="+strconv.Itoa(port), "LLAMA_ARG_LOG_COLORS=off")
 	// No Pdeathsig: Go may end the OS thread that started the child, which would kill it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, _ := cmd.StdinPipe()

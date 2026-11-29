@@ -8,10 +8,13 @@
  * model to load, queued, reading the prompt, thinking, writing, with
  * tokens and speed; after an answer its figures. It also says when the
  * engine is down. The engine log opens beside it for the details.
+ *
+ * A speech recognition model cannot chat: while one is active a note
+ * takes the composer's place and points to the API page.
  */
 import * as api from './api.js';
 import { ctx } from './main.js';
-import { $, esc, icon, head, switchHtml, toast, num, tps, dur, pct, ago, clock, isoTime, empty } from './ui.js';
+import { $, esc, icon, head, switchHtml, alertHtml, toast, num, tps, dur, pct, ago, clock, isoTime, empty, isSpeech } from './ui.js';
 import { renderMarkdown } from './markdown.js';
 
 const DS = window.DS;
@@ -296,6 +299,8 @@ function statusLine() {
     return quietLine('alertCircle', `${e.state === 'crashed' ? 'The engine crashed' : 'The engine could not start'}: ${esc(e.error || e.message)} · `, models);
   }
   if (!e.modelId || e.state === 'stopped') return quietLine('stopCircle', 'No model is loaded · activate one on ', models);
+  if (isSpeech(e)) return quietLine('info', `${esc(e.modelName)} is a speech recognition model · it cannot chat`);
+  if (e.state === 'unloaded') return quietLine('clock', `${esc(e.modelName)} is unloaded (auto mode) · sending loads it again`);
   if (e.state !== 'ready') {
     return quietLine('clock', `${esc(e.message || `${e.modelName} is loading`)}${e.progress != null ? ` · ${pct(e.progress)}` : ''} · you can send already, the answer waits for it`);
   }
@@ -342,6 +347,25 @@ function paintRun() {
 function paintStatus() {
   const line = $('#chat-status', ctx.page);
   if (line) DS.dom.morphHtml(line, statusLine());
+  paintSpeech();
+}
+
+/* A speech model is active: the note instead of the composer. */
+const speechActive = () => isSpeech((ctx.status && ctx.status.engine) || null);
+
+function speechNoteHtml() {
+  return alertHtml('', 'This is a speech recognition model',
+    'It cannot chat: send audio to <code>/v1/audio/transcriptions</code> (examples on the <a href="#/api">API page</a>). To chat, activate a language model on the <a href="#/models">Models page</a>.');
+}
+
+function paintSpeech() {
+  const note = $('#chat-speech', ctx.page);
+  const form = $('#composer', ctx.page);
+  if (!note || !form) return;
+  const speech = speechActive() && !run;
+  if (note.hidden !== speech) return;
+  note.hidden = !speech;
+  form.hidden = speech;
 }
 
 function renderLog() {
@@ -413,7 +437,8 @@ const view = {
           `<p class="so-statusline__text" id="chat-status" aria-live="off">${statusLine()}</p>` +
           `<button class="ds-btn ds-btn--text ds-sm" type="button" data-act="engine-log">${icon('terminal', 16)}Engine log</button>` +
         '</div>' +
-        '<form class="ds-composer so-composer" id="composer">' +
+        `<div class="so-composer" id="chat-speech"${speechActive() ? '' : ' hidden'}>${speechNoteHtml()}</div>` +
+        `<form class="ds-composer so-composer" id="composer"${speechActive() ? ' hidden' : ''}>` +
           '<textarea class="ds-composer__input ds-input--grow" rows="1" aria-label="Message" placeholder="Message the model"></textarea>' +
           '<button class="ds-btn ds-btn--filled ds-btn--icon" type="submit" aria-label="Send" data-tip="Send">' +
             `<span class="ds-icon-swap" data-swap="a"><span class="ds-icon-swap__a">${icon('send', 20)}</span><span class="ds-icon-swap__b">${icon('square', 20)}</span></span></button>` +

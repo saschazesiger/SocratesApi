@@ -2,25 +2,31 @@
  * Models: the active model with the engine's state, what it does right now
  * and where its weights live (GPU, RAM, NVMe), all live from the status
  * stream; then the installed models with their downloads, and the actions
- * activate, settings, retry and delete.
+ * activate, settings, retry and delete. Speech recognition models (CrispASR)
+ * show the same, without the figures of a language model (context, tok/s).
  */
 import * as api from './api.js';
 import { ctx } from './main.js';
 import {
   $, M, esc, icon, head, chip, busyButton, alertHtml, progressHtml, empty, toast, toastError,
-  engineChip, engineBusy, modelChip, num, mem, size, span, dur, pct, rate, tps, plural, params,
+  engineChip, engineBusy, modelChip, isSpeech, languageName, languagesText, num, mem, size, span, dur, pct, rate, tps, plural, params,
 } from './ui.js';
 import { placementHtml, othersOf } from './placement.js';
 
 const DS = window.DS;
 
-const STAGES = { reading: 'Reading the files into memory', text_model: 'Loading the model weights', spec_model: 'Loading the draft model', mmproj_model: 'Loading the vision projector' };
+const STAGES = { reading: 'Reading the files into memory', text_model: 'Loading the model weights', spec_model: 'Loading the draft model', mmproj_model: 'Loading the vision projector', speech: 'Loading the speech model onto the GPU' };
 
 /** The parts of a meta line, kept apart by the system's dots. */
 const parts = (list) => `<span class="ds-parts"><span class="ds-parts__list">${list.filter(Boolean).map((p) => `<span>${p}</span>`).join('')}</span></span>`;
 
 function tags(m) {
   const out = [];
+  if (isSpeech(m)) {
+    out.push('<span class="ds-tag">Speech recognition</span>');
+    const langs = m.meta.languages || [];
+    if (langs.length) out.push(`<span class="ds-tag ds-tone-neutral" data-tip="${esc(langs.map(languageName).join(', '))}">${esc(languagesText(langs))}</span>`);
+  }
   if (m.meta && m.meta.moe) out.push(`<span class="ds-tag ds-tone-neutral">MoE ${m.meta.experts ? `· ${m.meta.expertsUsed} of ${m.meta.experts} experts` : ''}</span>`);
   if (m.mmproj || (m.meta && m.meta.vision)) out.push('<span class="ds-tag ds-tone-neutral">Vision</span>');
   if (m.meta && m.meta.mtp) out.push('<span class="ds-tag ds-tone-neutral">MTP</span>');
@@ -52,29 +58,52 @@ function activityText(s) {
   return `${icon('checkCircle', 16)}Idle · no request yet`;
 }
 
+/** The same for a speech model: CrispASR reports no tokens, only that it transcribes. */
+function speechActivityText(s) {
+  const now = (s.activity && s.activity.requests) || [];
+  if (!now.length) return `${icon('checkCircle', 16)}Idle · waiting for audio on /v1/audio/transcriptions`;
+  const r = now[0];
+  const who = r.key ? `key ${esc(r.key)}` : 'the API';
+  return `${icon('activity', 16)}Transcribing for ${who}${now.length > 1 ? ` · ${now.length - 1} waiting` : ''}`;
+}
+
+/** Auto mode, as a quiet chip beside the engine's state. */
+function autoChip(d) {
+  const st = d.settings || {};
+  if (!st.autoMode) return '';
+  const idle = st.idleMinutes ? `unloaded after ${plural(st.idleMinutes, 'minute')} without requests` : 'never unloaded';
+  return `<a class="ds-pressable" href="#/settings" data-tip="${esc(`Auto mode: requests choose their model by name; ${idle}.`)}">${chip('', 'Auto mode', 'repeat')}</a>`;
+}
+
+function stateHtml(d, e) {
+  const auto = autoChip(d);
+  return auto ? `<span class="ds-cluster">${auto}${engineChip(e)}</span>` : engineChip(e);
+}
+
 function liveHtml(d, s) {
   const e = s.engine;
   if (!e.modelId) {
     const ready = d.models.some((m) => m.state === 'ready');
-    return `<div class="ds-card__row"><h2 class="ds-card__title">Active model</h2>${engineChip(e)}</div>` +
+    return `<div class="ds-card__row"><h2 class="ds-card__title">Active model</h2>${stateHtml(d, e)}</div>` +
       empty({ glyph: 'layers', title: 'No model is loaded',
         text: ready ? 'Activate one of your models below. It stays loaded until you choose another, so the API answers at once.' : 'Add a model from Hugging Face to start. It is downloaded once and kept in the models folder.',
         action: ready ? '' : '<a class="ds-btn ds-btn--tonal" href="#/models/add">Add a model</a>' });
   }
   const m = d.models.find((x) => x.id === e.modelId);
+  const speech = isSpeech(e) || isSpeech(m);
   const facts = [
     m ? esc(m.repo) : '',
     m ? esc(m.quant) : '',
-    e.ctx ? `${num(e.ctx)} tokens context` : '',
-    e.slots > 1 ? `${e.slots} parallel` : '',
+    !speech && e.ctx ? `${num(e.ctx)} tokens context` : '',
+    !speech && e.slots > 1 ? `${e.slots} parallel` : '',
     e.state === 'ready' && e.uptimeMs ? `up ${span(e.uptimeMs)}` : '',
     e.restarts ? plural(e.restarts, 'restart') : '',
-    e.version ? `llama.cpp ${esc(e.version)}` : '',
+    speech ? 'runs in CrispASR' : e.version ? `llama.cpp ${esc(e.version)}` : '',
   ];
   let body = '';
   if (engineBusy(e)) {
     const known = e.progress != null;
-    const stage = e.state === 'loading' && STAGES[e.stage] ? STAGES[e.stage] : e.state === 'planning' ? 'Planning where the weights go' : 'Starting llama-server';
+    const stage = e.state === 'loading' && STAGES[e.stage] ? STAGES[e.stage] : e.state === 'planning' ? 'Planning where the weights go' : speech ? 'Starting CrispASR' : 'Starting llama-server';
     body = progressHtml(e.progress || 0, 'Engine start', `${e.message}${known ? ` · ${pct(e.progress)}` : ''}`,
       `${stage && !e.message.toLowerCase().includes(stage.split(' ').pop()) ? `${stage} · ` : ''}for ${span(Date.now() - e.since)}`, !known);
   } else if (e.state === 'error' || e.state === 'crashed') {
@@ -82,6 +111,8 @@ function liveHtml(d, s) {
       '<button class="ds-btn ds-btn--text ds-sm" type="button" data-act="engine-log">Engine log</button>');
   } else if (e.state === 'stopped') {
     body = alertHtml('', '', 'The engine is stopped. Restart it to load this model again.');
+  } else if (e.state === 'unloaded') {
+    body = alertHtml('', '', esc(e.message || 'Unloaded after a while without requests; the next request loads it again.'));
   }
   let placement = '';
   if (s.placement) {
@@ -93,32 +124,41 @@ function liveHtml(d, s) {
       (notes.length ? `<ul class="ds-plain-list ds-muted">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : '') +
       '</div>';
   }
-  return `<div class="ds-card__row"><h2 class="ds-card__title">${esc(e.modelName || (m && m.name) || e.modelId)}</h2>${engineChip(e)}</div>` +
+  return `<div class="ds-card__row"><h2 class="ds-card__title">${esc(e.modelName || (m && m.name) || e.modelId)}</h2>${stateHtml(d, e)}</div>` +
     `<p class="ds-meta">${parts(facts)}</p>` +
-    (e.summary && !engineBusy(e) ? `<p class="ds-muted">${esc(e.summary)}</p>` : '') +
+    (e.summary && !engineBusy(e) && e.state !== 'unloaded' ? `<p class="ds-muted">${esc(e.summary)}</p>` : '') +
     (m && tags(m) ? `<p>${tags(m)}</p>` : '') +
     body +
-    (e.state === 'ready' ? `<p class="ds-meta" role="status">${activityText(s)}</p>` : '') +
+    (e.state === 'ready' ? `<p class="ds-meta" role="status">${speech ? speechActivityText(s) : activityText(s)}</p>` : '') +
     placement;
 }
 
 function actionsKey(s) {
   const e = s.engine;
-  return `${e.modelId}|${e.modelId ? 'on' : 'off'}|${(e.args || []).join(' ')}`;
+  return `${e.modelId}|${e.modelId ? 'on' : 'off'}|${e.state === 'unloaded'}|${(e.args || []).join(' ')}`;
+}
+
+/* The command line as it ran: llama-server's arguments come without the program, CrispASR's start with its path. */
+function commandOf(e) {
+  return isSpeech(e) ? e.args.join(' ') : `llama-server ${e.args.join(' ')}`;
 }
 
 function actionsHtml(s) {
   const e = s.engine;
   if (!e.modelId) return '';
+  // Unloaded by auto mode: activating loads it again (a restart would leave it unloaded).
+  const first = e.state === 'unloaded'
+    ? busyButton('ds-btn ds-btn--tonal', 'Load now', 'Loading', 'Loading', `data-activate="${esc(e.modelId)}"`, 'zap')
+    : busyButton('ds-btn ds-btn--tonal', 'Restart', 'Restarting', 'Restarted', 'data-act="restart"', 'refresh');
   return '<div class="ds-cluster">' +
-    busyButton('ds-btn ds-btn--tonal', 'Restart', 'Restarting', 'Restarted', 'data-act="restart"', 'refresh') +
+    first +
     busyButton('ds-btn', 'Unload', 'Unloading', 'Unloaded', 'data-act="stop"', 'power') +
     `<a class="ds-btn ds-btn--text" href="#/models/settings?id=${encodeURIComponent(e.modelId)}">${icon('sliders', 16)}Settings</a>` +
     `<button class="ds-btn ds-btn--text" type="button" data-act="engine-log">${icon('terminal', 16)}Engine log</button>` +
     '</div>' +
     (e.args && e.args.length
       ? `<details class="ds-collapsible ds-disclosure"><summary>Command line${icon('chevronDown', 20, 'ds-chevron')}</summary><div class="ds-disclosure__body">` +
-        `<div class="ds-field__row ds-field__row--top"><pre class="ds-code-block ds-code-block--wrap so-grow" id="engine-args" tabindex="0" aria-label="The llama-server command line"><code>${esc(`llama-server ${e.args.join(' ')}`)}</code></pre>` +
+        `<div class="ds-field__row ds-field__row--top"><pre class="ds-code-block ds-code-block--wrap so-grow" id="engine-args" tabindex="0" aria-label="The engine's command line"><code>${esc(commandOf(e))}</code></pre>` +
         `<button class="ds-btn ds-btn--quiet ds-btn--icon" type="button" aria-label="Copy the command line" data-tip="Copy" data-copy="engine-args"><span class="ds-icon-swap" data-swap="a"><span class="ds-icon-swap__a">${icon('copy', 20)}</span><span class="ds-icon-swap__b">${icon('check', 20)}</span></span></button></div>` +
         '</div></details>'
       : '');
@@ -137,8 +177,11 @@ function transferHtml(m, t, s) {
   const left = t && t.bytesPerSec ? (total - done) / t.bytesPerSec : 0;
   const convert = m.state === 'converting' && (s.converts || []).find((c) => c.modelId === m.id);
   if (convert) {
-    const overall = ((convert.step - 1) + (convert.progress || 0)) / (convert.steps || 1);
-    return progressHtml(overall, `Conversion of ${m.name}`, `Step ${convert.step} of ${convert.steps}: ${convert.title} · ${pct(convert.progress)}`,
+    // progress is over all steps (5 for llama.cpp, 4 for a speech model); the label says how far the current step is.
+    const steps = convert.steps || 1;
+    const overall = Math.max(0, Math.min(1, convert.progress || 0));
+    const local = Math.max(0, Math.min(1, overall * steps - (convert.step - 1)));
+    return progressHtml(overall, `Conversion of ${m.name}`, `Step ${convert.step} of ${steps}: ${convert.title} · ${pct(local)}`,
       `${convert.message || ''}${t && t.bytesPerSec ? ` · ${rate(t.bytesPerSec)} · ${span(left * 1000)} left` : ''}`);
   }
   if (m.state === 'converting') {
@@ -228,13 +271,20 @@ async function act(button, work, done) {
 
 export default {
   title: 'Models',
-  topics: ['models'],
-  load: () => api.get('/api/models'),
+  topics: ['models', 'settings'],
+  async load() {
+    // The settings only say whether auto mode is on: the page works without them.
+    const [models, settings] = await Promise.all([api.get('/api/models'), api.get('/api/settings').catch(() => ({}))]);
+    return { ...models, settings };
+  },
 
   html(d) {
     const s = statusOf();
     shownActions = actionsKey(s);
-    return head('Models', 'The active model stays loaded and answers the API and the chat. Everything here updates live.',
+    const lead = d.settings && d.settings.autoMode
+      ? 'Auto mode: each request loads the model it names, one at a time. Everything here updates live.'
+      : 'The active model stays loaded and answers the API and the chat. Everything here updates live.';
+    return head('Models', lead,
       `<a class="ds-btn ds-btn--filled" href="#/models/add">${icon('plus', 18)}Add a model</a>`) +
       '<section class="ds-card" aria-label="Active model">' +
         `<div class="ds-stack" id="active-live">${liveHtml(d, s)}</div>` +
@@ -261,7 +311,9 @@ export default {
     let el;
     if ((el = t.closest('[data-activate]'))) {
       const m = d.models.find((x) => x.id === el.getAttribute('data-activate'));
-      act(el, () => api.post(`/api/models/${encodeURIComponent(m.id)}/activate`), `Loading ${m.name}. The engine switches as soon as it is ready.`);
+      if (!m) return;
+      const again = m.id === statusOf().engine.modelId;
+      act(el, () => api.post(`/api/models/${encodeURIComponent(m.id)}/activate`), again ? `Loading ${m.name} again.` : `Loading ${m.name}. The engine switches as soon as it is ready.`);
     } else if ((el = t.closest('[data-retry]'))) {
       act(el, () => api.post(`/api/models/${encodeURIComponent(el.getAttribute('data-retry'))}/retry`), 'The download starts again.');
     } else if ((el = t.closest('[data-act="restart"]'))) {

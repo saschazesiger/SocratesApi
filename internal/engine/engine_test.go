@@ -125,3 +125,22 @@ func TestWithBatches(t *testing.T) {
 		t.Errorf("an explicit batch wins, got %v", p.Args)
 	}
 }
+
+func TestSpeechLanguage(t *testing.T) {
+	meta := Meta{Kind: KindTranscription, Languages: []string{"en", "fr", "de"}}
+	if l := speechLanguage(Settings{Language: "de"}, meta); l != "de" {
+		t.Errorf("setting ignored: %s", l)
+	}
+	if l := speechLanguage(Settings{}, meta); l != "en" {
+		t.Errorf("default: %s", l)
+	}
+	if l := speechLanguage(Settings{}, Meta{Languages: []string{"ar"}}); l != "ar" {
+		t.Errorf("only language: %s", l)
+	}
+	if errs := (Settings{Language: "Deutsch"}).Validate(); errs["language"] == "" {
+		t.Error("a language name passed as a code")
+	}
+	if !IsSpeechArch("cohere-transcribe") || IsSpeechArch("qwen35") {
+		t.Error("speech architectures")
+	}
+}

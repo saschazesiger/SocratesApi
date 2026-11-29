@@ -4,13 +4,14 @@
  * with their size and how they fit this machine, the vision projector and
  * a name, then Download. A repository without GGUF files points to GGUF
  * versions by others and, where llama.cpp can convert it, offers to convert
- * it here.
+ * it here. A speech recognition model (Cohere Transcribe) is converted to a
+ * 16-bit GGUF for CrispASR: one action, no choice of quantisation.
  */
 import * as api from './api.js';
 import { ctx } from './main.js';
 import {
   $, M, esc, icon, head, chip, busyButton, alertHtml, empty, toast, toastError, showFieldErrors, clearErrors,
-  num, size, params, ago,
+  languagesText, num, size, params, ago,
 } from './ui.js';
 import { FITS } from './placement.js';
 
@@ -211,7 +212,23 @@ function convertHtml(r) {
     '</section>';
 }
 
+/* A speech model: CrispASR runs it in 16 bits, so there is nothing to choose but the name. */
+function speechHtml(r) {
+  const bytes = r.safetensorsBytes || (r.params ? r.params * 2 : 0);
+  const about = bytes ? ` · ~${size(bytes)}` : '';
+  return alertHtml('', 'A speech recognition model',
+    'Socrates converts it to a 16-bit GGUF and runs it in CrispASR, all on the GPU. It transcribes audio sent to <code>/v1/audio/transcriptions</code>; it cannot chat.') +
+    '<form class="ds-form" id="convert-form" novalidate>' +
+      '<input type="hidden" id="convert-quant" value="F16">' +
+      '<div class="ds-field"><label class="ds-field__label" for="convert-name">Name</label>' +
+        `<input class="ds-input" id="convert-name" data-field="name" autocomplete="off" maxlength="80" value="${esc(`${shortName(r.id)} · F16`)}"></div>` +
+      `<div class="ds-form-actions">${busyButton('ds-btn ds-btn--filled', `Convert for speech recognition · F16${about}`, 'Starting', 'Started', 'type="submit"', 'wand')}` +
+        `<p class="ds-meta">${icon('hardDrive', 16)}Downloads the original weights${bytes ? ` (${size(bytes)})` : ''}; about twice that is needed on the disk while it converts.</p></div>` +
+    '</form>';
+}
+
 function noGgufHtml(r) {
+  if (r.speech) return speechHtml(r);
   const others = r.quantized || [];
   let out = alertHtml('', 'This repository has no GGUF files',
     `Socrates runs models in the GGUF format. ${others.length ? 'Others have published GGUF versions of it: pick one below.' : ''}${r.convertible ? ' You can also convert it yourself.' : ''}`);
@@ -238,6 +255,7 @@ function repoHtml(d) {
   const facts = [
     r.params ? `${params(r.params)} parameters` : '',
     r.pipeline ? esc(r.pipeline) : '',
+    r.languages && r.languages.length ? esc(languagesText(r.languages)) : '',
     r.license ? `licence ${esc(r.license)}` : '',
     r.baseModel ? `based on <a href="#/models/add?repo=${encodeURIComponent(r.baseModel)}">${esc(r.baseModel)}</a>` : '',
   ].filter(Boolean);

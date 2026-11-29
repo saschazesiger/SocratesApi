@@ -99,7 +99,7 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 	}
 	plan := speechPlan(paths, meta)
 	lang := speechLanguage(settings, meta)
-	args := []string{"--server", "-m", paths[0], "--host", "127.0.0.1", "--port", strconv.Itoa(e.cfg.Port), "-l", lang}
+	args := []string{"--server", "-m", paths[0], "--host", "127.0.0.1", "--port", strconv.Itoa(e.pickPort()), "-l", lang}
 	extra, _ := SplitArgs(settings.ExtraArgs)
 	args = append(args, extra...)
 
@@ -120,7 +120,11 @@ func (e *Engine) runSpeech(ctx context.Context, m store.Model) {
 	// CrispASR brings its own ggml libraries next to the binary; they must
 	// not mix with llama.cpp's.
 	dir := filepath.Dir(e.cfg.CrispASR)
-	cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+dir)
+	libs := dir
+	if old := os.Getenv("LD_LIBRARY_PATH"); old != "" {
+		libs += ":" + old
+	}
+	cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+libs)
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, _ := cmd.StdoutPipe()
