@@ -58,6 +58,11 @@ func New(d Deps) *Server {
 	d.Proxy.Changed = s.hub.statusChanged
 	d.Proxy.RequestLogged = func() { s.notify("requests", "keys") }
 	d.Proxy.RequireKey = s.keyNeeded
+	d.Proxy.Auto = s.autoMode
+	if s.autoMode().On {
+		// Auto mode loads the active model with the first request.
+		d.Engine.SetParked()
+	}
 	d.Downloader.Changed = func() { s.hub.statusChanged(); s.notify("models") }
 	d.Downloader.Done = s.downloadDone
 	if d.Converter != nil {
@@ -78,6 +83,7 @@ func (s *Server) notify(topics ...string) { s.d.App.Notify(topics...) }
 // and a look at who is still signed in.
 func (s *Server) Run(ctx context.Context) {
 	s.resume()
+	go s.d.Proxy.RunIdle(ctx)
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	again := time.NewTicker(recheck)

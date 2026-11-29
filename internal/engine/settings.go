@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -33,6 +34,9 @@ type Settings struct {
 	PresencePenalty *float64 `json:"presencePenalty,omitempty"`
 	RepeatPenalty   *float64 `json:"repeatPenalty,omitempty"`
 	ExtraArgs       string   `json:"extraArgs,omitempty"`
+	// Language is what a speech recognition model expects when a request
+	// names none (ISO 639-1, e.g. "de").
+	Language string `json:"language,omitempty"`
 }
 
 // Auto is "auto" or a non-negative number in JSON.
@@ -123,14 +127,19 @@ func (s Settings) Validate() map[string]string {
 	if _, err := SplitArgs(s.ExtraArgs); err != nil {
 		errs["extraArgs"] = err.Error()
 	}
+	if s.Language != "" && !langRe.MatchString(s.Language) {
+		errs["language"] = "Use a language code such as de, en or fr."
+	}
 	for _, a := range mustSplit(s.ExtraArgs) {
 		switch a {
-		case "--host", "--port", "-m", "--model", "--api-key", "--api-key-file":
+		case "--host", "--port", "-m", "--model", "--api-key", "--api-key-file", "--api-keys", "--server":
 			errs["extraArgs"] = a + " is set by Socrates API; leave it out."
 		}
 	}
 	return errs
 }
+
+var langRe = regexp.MustCompile(`^[a-z]{2,3}$`)
 
 func mustSplit(s string) []string { a, _ := SplitArgs(s); return a }
 

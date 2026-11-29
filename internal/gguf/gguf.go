@@ -94,6 +94,22 @@ func (f *File) String(key string) string {
 	return s
 }
 
+// Strings reads an array of strings (a short one: long arrays keep only
+// their length).
+func (f *File) Strings(key string) []string {
+	if strings.HasPrefix(key, ".") {
+		key = f.Arch() + key
+	}
+	a, _ := f.Meta[key].([]any)
+	var out []string
+	for _, x := range a {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // Has reports whether a metadata key exists.
 func (f *File) Has(key string) bool { _, ok := f.Meta[key]; return ok }
 

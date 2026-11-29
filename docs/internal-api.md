@@ -33,19 +33,20 @@ with a 4xx/5xx status. Times are Unix milliseconds, sizes are bytes.
 ```jsonc
 {
   "engine": {
-    "state": "stopped",        // stopped | planning | starting | loading | ready | error | crashed
+    "state": "stopped",        // stopped | planning | starting | loading | ready | error | crashed | unloaded (auto mode: no requests for a while; the next one loads it)
     "message": "Loading weights into memory", // one short sentence for the person, always set
     "progress": 0.42,          // 0..1 while planning/loading, else null
-    "stage": "text_model",     // text_model | spec_model | mmproj_model while loading
+    "stage": "text_model",     // text_model | spec_model | mmproj_model | reading | speech (a speech model loading) while loading
     "since": 1731400000000,    // when the state began
     "error": "",               // last error in plain English (state error/crashed)
     "modelId": "huihui-qwen3-8-27b-q4-k",
     "modelName": "Huihui Qwen3.8 27B Q4_K",
+    "kind": "",                // "transcription" for a speech recognition model (CrispASR), "" for a language model
     "ctx": 32768,              // context the engine runs with
     "slots": 1,
     "restarts": 0,
     "uptimeMs": 123456,
-    "args": ["-m", "/data/models/...", "-c", "32768", "..."] // the full llama-server command line, for debugging
+    "args": ["-m", "/data/models/...", "-c", "32768", "..."] // the full llama-server (or crispasr) command line, for debugging
   },
   "activity": {
     "running": 1, "queued": 0,
@@ -58,7 +59,7 @@ with a 4xx/5xx status. Times are Unix milliseconds, sizes are bytes.
       "startedAt": 1731400000000 } ],
     "last": { "promptTokens": 812, "cachedTokens": 0, "completionTokens": 233, "promptTps": 1450.2, "genTps": 38.5, "ms": 6600, "at": 1731400000000 }
   },
-  "placement": {                             // of the active model; null when nothing is loaded or planned
+  "placement": {                             // of the active model; null when nothing is loaded or planned. A speech model: all on the GPU, gpu.weights = file, gpu.compute = measured rest, layers = encoder + decoder layers
     "source": "measured",                    // estimated (before load) | measured (from the running engine)
     "fileBytes": 16810000000,
     "layers": { "total": 65, "gpu": 65, "expertLayersOnCpu": 0, "moe": false },
@@ -91,7 +92,9 @@ A **Model** as returned by the server:
   "error": "", "progress": 1,  // 0..1 while downloading or converting
   "active": true,
   "meta": { "arch": "qwen35", "params": 27800000000, "ctxTrain": 262144, "layers": 65, "experts": 0, "expertsUsed": 0,
-            "moe": false, "vision": true, "mtp": true, "chatTemplate": true },
+            "moe": false, "vision": true, "mtp": true, "chatTemplate": true,
+            "kind": "",                // "transcription": a speech recognition model, run by CrispASR (no placement settings, no chat)
+            "languages": [] },         // a speech model: the languages it understands (ISO 639-1)
   "settings": { /* Settings, see below */ },
   "createdAt": 0
 }
@@ -117,16 +120,19 @@ A **Model** as returned by the server:
 | `gpuReserveMb` | int | 1024 | VRAM kept free by the automatic fit |
 | `preload` | bool | true | read the weights that live in RAM into the page cache right after start |
 | `temperature`, `topP`, `topK`, `minP`, `presencePenalty`, `repeatPenalty` | number | model card | default sampling |
-| `extraArgs` | string | "" | more llama-server flags, as on a command line |
+| `extraArgs` | string | "" | more llama-server flags (crispasr flags for a speech model), as on a command line |
+| `language` | string | the model card's, else `en`/`de` if the model knows it | speech models only: the language when a request names none (`de` for Swiss German models, which write Standard German) |
+
+A speech model (`meta.kind` `transcription`) uses only `language` and `extraArgs`; the others do not apply.
 
 | Method | Path | Body | Answer |
 |---|---|---|---|
 | GET | `/api/models` | | `{models: [Model], activeId, dataDir, freeBytes}` |
 | POST | `/api/models` | `{repo, files: ["a.gguf"], mmproj: "mmproj.gguf" or "", name}` | the new Model (download starts) |
-| POST | `/api/models/convert` | `{repo, quant: "Q4_K_M", name}` | the new Model (state converting) |
+| POST | `/api/models/convert` | `{repo, quant: "Q4_K_M", name}` | the new Model (state converting); a speech repo (`speech: true`) is converted to `F16` for CrispASR (quant `F16` or empty), in 4 steps instead of 5 |
 | PATCH | `/api/models/{id}` | `{name?, settings?}` | the Model; if active, the engine restarts with it |
 | DELETE | `/api/models/{id}` | | removes files too |
-| POST | `/api/models/{id}/activate` | | starts the engine with it |
+| POST | `/api/models/{id}/activate` | | starts the engine with it (also when auto mode unloaded it) |
 | POST | `/api/models/{id}/plan` | `{settings}` | [Plan](#plan) without loading anything (takes a few seconds) |
 | POST | `/api/models/{id}/retry` | | restarts a failed download |
 | POST | `/api/engine/stop` | | unloads, no active model |
@@ -161,7 +167,9 @@ A **Model** as returned by the server:
       "fit": "gpu", "note": "Fits on the GPU with 32k context", "recommended": true } ],
   "mmproj": [ { "file": "mmproj-model-bf16.gguf", "size": 930000000 } ],
   "quantized": [ { "id": "mradermacher/...-GGUF", "downloads": 49375 } ], // GGUF versions made by others (when gguf is false)
-  "convertible": true                 // safetensors of an architecture llama.cpp can convert
+  "convertible": true,                // safetensors of an architecture llama.cpp can convert
+  "speech": false,                    // a speech recognition model Socrates converts for CrispASR (Cohere Transcribe): offer "Convert" with F16 only
+  "languages": ["gsw", "de"]          // of the model card
 }
 ```
 
@@ -180,8 +188,15 @@ chunks may carry `prompt_progress: {total, cache, processed, time_ms}` and `timi
 | POST | `/api/keys` | `{name}` | `{key: Key, secret: "sk-soc-..."}` (the secret is shown once) |
 | DELETE | `/api/keys/{id}` | | |
 | GET | `/api/requests` | | `{requests: [Request]}` the latest 100 |
-| GET | `/api/settings` | | `{hfToken: "set" or "", requireKey: true, modelsDir}` |
-| PUT | `/api/settings` | `{hfToken?, requireKey?}` | the settings |
+| GET | `/api/settings` | | `{hfToken: "set" or "", requireKey: true, modelsDir, autoMode: false, idleMinutes: 15}` |
+| PUT | `/api/settings` | `{hfToken?, requireKey?, autoMode?, idleMinutes?}` | the settings; `idleMinutes` 0 (never unload) … 10080 |
+
+**Auto mode** (`autoMode`): a request to `/v1` chooses its model by `model` (id, name or Hugging Face repository);
+Socrates loads it, unloading the one before (one model in memory at a time), after the running requests of that one
+have ended. A name that matches no model gets the active model if its kind fits the endpoint, else the one of that
+kind used last (`/v1/audio/transcriptions` → a speech model). After `idleMinutes` without requests the model is
+unloaded (engine state `unloaded`); the next request loads it again. Turning auto mode off loads the active model
+again.
 
 Key: `{id, name, prefix, createdAt, lastUsedAt, requests, tokensIn, tokensOut}`.
 Request: `{id, at, source, keyName, path, model, status, promptTokens, cachedTokens, completionTokens, promptTps, genTps, ms, error}`.

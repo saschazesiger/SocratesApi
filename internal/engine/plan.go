@@ -30,7 +30,23 @@ type Meta struct {
 	ChatTemplate bool   `json:"chatTemplate"`
 	Embedding    bool   `json:"embedding"`
 	FileType     string `json:"fileType"`
+	// Kind is "transcription" for speech recognition models (run by
+	// CrispASR), "" for the language models llama.cpp runs.
+	Kind      string   `json:"kind,omitempty"`
+	Languages []string `json:"languages,omitempty"` // what a speech model understands
 }
+
+// KindTranscription marks speech recognition models.
+const KindTranscription = "transcription"
+
+// speechArchs are the GGUF architectures of speech recognition models that
+// CrispASR runs and llama.cpp does not, with the key of their language list.
+var speechArchs = map[string]string{
+	"cohere-transcribe": "cohere_transcribe.supported_languages",
+}
+
+// IsSpeechArch reports whether a GGUF architecture is a speech model.
+func IsSpeechArch(arch string) bool { _, ok := speechArchs[arch]; return ok }
 
 // ReadMeta inspects the GGUF file(s) of a model.
 func ReadMeta(paths []string, hasMMProj bool) (Meta, *gguf.File, error) {
@@ -75,6 +91,11 @@ func ReadMeta(paths []string, hasMMProj bool) (Meta, *gguf.File, error) {
 		}
 	}
 	m.MoE = m.Experts > 1 && m.ExpertBytes > 0
+	if key, ok := speechArchs[m.Arch]; ok {
+		m.Kind = KindTranscription
+		m.Languages = f.Strings(key)
+		m.Layers = int(f.Uint(".encoder.n_layers") + f.Uint(".decoder.n_layers"))
+	}
 	return m, f, nil
 }
 

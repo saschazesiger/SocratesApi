@@ -63,6 +63,20 @@ type settings struct {
 	// (secret.key or SOCRATES_SECRET_KEY), as the tunnel's token is.
 	HFTokenSealed []byte `json:"hfTokenSealed,omitempty"`
 	RequireKey    *bool  `json:"requireKey"`
+	// AutoMode: requests choose their model, which is loaded for them
+	// (only one at a time); after IdleMinutes without requests it is
+	// unloaded (0: never).
+	AutoMode    bool `json:"autoMode"`
+	IdleMinutes *int `json:"idleMinutes"`
+}
+
+// defaultIdleMinutes is how long auto mode keeps a model without requests.
+const defaultIdleMinutes = 15
+
+// autoMode is the proxy's view of the setting.
+func (s *Server) autoMode() proxy.AutoMode {
+	st := s.settings()
+	return proxy.AutoMode{On: st.AutoMode, Idle: time.Duration(*st.IdleMinutes) * time.Minute}
 }
 
 // hfTokenObject is the name the token is sealed under.
@@ -74,6 +88,10 @@ func (s *Server) settings() settings {
 	if st.RequireKey == nil {
 		t := true
 		st.RequireKey = &t
+	}
+	if st.IdleMinutes == nil {
+		n := defaultIdleMinutes
+		st.IdleMinutes = &n
 	}
 	return st
 }
@@ -139,18 +157,27 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	if s.hfToken(st) != "" {
 		tok = "set"
 	}
-	writeJSON(w, 200, map[string]any{"hfToken": tok, "requireKey": *st.RequireKey, "modelsDir": s.d.ModelsDir})
+	writeJSON(w, 200, map[string]any{"hfToken": tok, "requireKey": *st.RequireKey, "modelsDir": s.d.ModelsDir,
+		"autoMode": st.AutoMode, "idleMinutes": *st.IdleMinutes})
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		HFToken    *string `json:"hfToken"`
-		RequireKey *bool   `json:"requireKey"`
+		HFToken     *string `json:"hfToken"`
+		RequireKey  *bool   `json:"requireKey"`
+		AutoMode    *bool   `json:"autoMode"`
+		IdleMinutes *int    `json:"idleMinutes"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
 	st := s.settings()
+	if req.IdleMinutes != nil && (*req.IdleMinutes < 0 || *req.IdleMinutes > 7*24*60) {
+		msg := "Use 0 (never unload) up to 10 080 minutes (a week)."
+		writeJSON(w, 400, apiError{Error: msg, Fields: map[string]string{"idleMinutes": msg}})
+		return
+	}
+	wasAuto := st.AutoMode
 	if req.HFToken != nil {
 		t := strings.TrimSpace(*req.HFToken)
 		if t != "" && !strings.HasPrefix(t, "hf_") {
@@ -165,9 +192,21 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.RequireKey != nil {
 		st.RequireKey = req.RequireKey
 	}
+	if req.AutoMode != nil {
+		st.AutoMode = *req.AutoMode
+	}
+	if req.IdleMinutes != nil {
+		st.IdleMinutes = req.IdleMinutes
+	}
 	if err := s.d.Store.SetJSON("settings", st); err != nil {
 		s.fail(w, err)
 		return
+	}
+	switch {
+	case st.AutoMode && !wasAuto:
+		s.d.Proxy.Touch() // the idle time counts from now
+	case !st.AutoMode && wasAuto:
+		s.d.Engine.Unpark() // without auto mode the active model stays loaded
 	}
 	s.notify("settings")
 	s.getSettings(w, r)
@@ -647,10 +686,6 @@ func (s *Server) convertModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	quant := strings.ToUpper(strings.TrimSpace(req.Quant))
-	if !convert.ValidQuant(quant) {
-		writeError(w, 400, "Choose one of: "+strings.Join(convert.Quants, ", ")+".")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	repo, err := s.d.HF.Repo(ctx, repoID)
@@ -660,6 +695,26 @@ func (s *Server) convertModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if !repo.Convertible {
 		writeError(w, 400, "This repository has no safetensors weights that llama.cpp could convert.")
+		return
+	}
+	var settings json.RawMessage
+	if repo.Speech {
+		// Speech models are converted for CrispASR, in 16 bits.
+		if quant != "" && quant != convert.SpeechQuant {
+			writeError(w, 400, "Speech recognition models are converted to "+convert.SpeechQuant+" only.")
+			return
+		}
+		quant = convert.SpeechQuant
+		// The language of the model card is what requests get by default
+		// (Swiss German models are written as Standard German: "de").
+		for _, l := range repo.Languages {
+			if len(l) == 2 {
+				settings, _ = json.Marshal(engine.Settings{Language: strings.ToLower(l)})
+				break
+			}
+		}
+	} else if !convert.ValidQuant(quant) {
+		writeError(w, 400, "Choose one of: "+strings.Join(convert.Quants, ", ")+".")
 		return
 	}
 	snap := s.d.Engine.System()
@@ -674,7 +729,7 @@ func (s *Server) convertModel(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = path.Base(repoID) + " · " + quant
 	}
-	m := store.Model{ID: id, Name: name, Repo: repoID, Revision: "main", Quant: quant, State: "converting", Size: repo.Safetensors}
+	m := store.Model{ID: id, Name: name, Repo: repoID, Revision: "main", Quant: quant, State: "converting", Size: repo.Safetensors, Settings: settings}
 	if err := s.d.Store.PutModel(m); err != nil {
 		s.fail(w, err)
 		return

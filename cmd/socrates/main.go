@@ -80,6 +80,7 @@ func main() {
 		LlamaBin:  env("SOCRATES_LLAMA", "/app/llama"),
 		Port:      enginePort,
 		ModelsDir: modelsDir,
+		CrispASR:  env("SOCRATES_CRISPASR", "/opt/crispasr/crispasr"),
 	}, st, sys)
 	eng.Logf = logf
 
@@ -92,11 +93,12 @@ func main() {
 	})
 	dl := hf.NewDownloader(hfc)
 	conv := convert.New(convert.Config{
-		Python:     env("SOCRATES_PYTHON", "python3"),
-		ScriptsDir: env("SOCRATES_CONVERT_SCRIPTS", "/opt/llama-convert"),
-		ToolsDir:   filepath.Join(dataDir, "tools"),
-		LlamaBin:   env("SOCRATES_LLAMA", "/app/llama"),
-		ModelsDir:  modelsDir,
+		Python:       env("SOCRATES_PYTHON", "python3"),
+		ScriptsDir:   env("SOCRATES_CONVERT_SCRIPTS", "/opt/llama-convert"),
+		ToolsDir:     filepath.Join(dataDir, "tools"),
+		LlamaBin:     env("SOCRATES_LLAMA", "/app/llama"),
+		ModelsDir:    modelsDir,
+		SpeechScript: env("SOCRATES_SPEECH_CONVERT", "/opt/crispasr-convert/convert-cohere-asr.py"),
 	}, st, hfc)
 	px := proxy.New(eng, st)
 	px.Logf = logf

@@ -28,8 +28,17 @@ import (
 type Engine interface {
 	BaseURL() string
 	WaitReady(ctx context.Context) error
+	// WaitFor waits until this model is ready ("" for the active one).
+	WaitFor(ctx context.Context, id string) error
 	ActiveID() string
 	Ready() bool
+	// Use loads a model for a request (auto mode), switching if needed.
+	Use(id, name string) error
+	// Park unloads the active model, keeping it active; Loaded reports
+	// whether one runs or loads; ReadyAt is when it became ready.
+	Park() bool
+	Loaded() bool
+	ReadyAt() time.Time
 }
 
 // Proxy forwards model requests.
@@ -46,6 +55,9 @@ type Proxy struct {
 	Logf          func(format string, args ...any)
 	// LoadTimeout is how long a request waits for a model that is loading.
 	LoadTimeout time.Duration
+	// Auto says whether auto mode is on: requests choose their model,
+	// which is loaded for them and unloaded after a while without any.
+	Auto func() AutoMode
 
 	client *http.Client
 	seq    atomic.Int64
@@ -54,6 +66,14 @@ type Proxy struct {
 	inflight map[string]*Req
 	last     *Summary
 	polling  bool
+
+	// auto mode
+	leaseID      string               // the model the running requests use
+	leaseN       int                  // how many
+	leaseFree    chan struct{}        // closed when leaseN drops to 0
+	wanting      map[string]int       // requests waiting for a lease, per model
+	lastUsed     map[string]time.Time // when a model last served a request
+	lastActivity time.Time            // when the last request ended
 }
 
 // Req is a request in flight.
@@ -102,6 +122,9 @@ func New(e Engine, st *store.Store) *Proxy {
 		client:     &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, DisableCompression: true}},
 		inflight:   map[string]*Req{},
 		Logf:       func(string, ...any) {},
+		leaseFree:  make(chan struct{}),
+		wanting:    map[string]int{},
+		lastUsed:   map[string]time.Time{},
 	}
 }
 
@@ -209,16 +232,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.Forward(w, r, body, "api", key)
 }
 
-func (p *Proxy) models(w http.ResponseWriter) {
-	id := p.Engine.ActiveID()
-	data := []map[string]any{}
-	if id != "" {
-		data = append(data, map[string]any{"id": id, "object": "model", "created": time.Now().Unix(), "owned_by": "socrates-api"})
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
-}
-
 // Forward sends a request to llama-server and streams the answer back.
 // source is "api" or "chat"; for the chat of the interface the stream
 // carries the prompt progress.
@@ -234,6 +247,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, body []byte, sou
 	defer func() {
 		p.mu.Lock()
 		delete(p.inflight, id)
+		p.lastActivity = time.Now()
 		p.mu.Unlock()
 		logged.Ms = time.Since(start).Milliseconds()
 		if r.URL.Path != "/v1/messages/count_tokens" && !strings.HasSuffix(r.URL.Path, "/tokenize") {
@@ -268,10 +282,49 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, body []byte, sou
 		}
 	}
 
-	// Wait for the model while it loads, instead of failing.
-	if !p.Engine.Ready() {
+	// Auto mode: the request chooses its model; it waits for the requests
+	// of another model to end, then that model is loaded.
+	target := ""
+	if p.Auto != nil && p.Auto().On {
 		wctx, cancel := context.WithTimeout(r.Context(), p.LoadTimeout)
-		err := p.Engine.WaitReady(wctx)
+		m, release, err := p.routeAuto(wctx, r, body)
+		cancel()
+		if err != nil {
+			if r.Context().Err() != nil {
+				logged.Status = 499
+				logged.Error = "the client gave up while waiting for its model"
+				return
+			}
+			msg := err.Error()
+			code := http.StatusServiceUnavailable
+			if errors.Is(err, context.DeadlineExceeded) {
+				msg = "Another model was busy with requests the whole time; try again in a moment."
+			} else if m.ID == "" {
+				code = http.StatusNotFound
+			}
+			logged.Status = code
+			logged.Error = msg
+			apiError(w, code, "unavailable", msg)
+			return
+		}
+		defer release()
+		target = m.ID
+		logged.Model = m.ID
+	} else if active := p.Engine.ActiveID(); active != "" && !isTranscription(r.URL.Path) && r.URL.Path != "/v1/models" {
+		// A speech model only transcribes; say so instead of CrispASR's 404.
+		if m, err := p.Store.Model(active); err == nil && kindOfMeta(m.Meta) == kindTranscription {
+			msg := "The active model (" + m.Name + ") is a speech recognition model: it answers /v1/audio/transcriptions only. Activate a language model on the Models page, or turn on auto mode (Settings) to load models by the name a request gives."
+			logged.Status = http.StatusBadRequest
+			logged.Error = msg
+			apiError(w, http.StatusBadRequest, "invalid_request_error", msg)
+			return
+		}
+	}
+
+	// Wait for the model while it loads, instead of failing.
+	if target != "" || !p.Engine.Ready() {
+		wctx, cancel := context.WithTimeout(r.Context(), p.LoadTimeout)
+		err := p.Engine.WaitFor(wctx, target)
 		cancel()
 		if err != nil {
 			msg := err.Error()
@@ -301,7 +354,9 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, body []byte, sou
 			up.Header.Set(h, v)
 		}
 	}
-	p.startPolling()
+	if !isTranscription(r.URL.Path) {
+		p.startPolling() // llama-server's slots; CrispASR has none
+	}
 	resp, err := p.client.Do(up)
 	if err != nil {
 		if r.Context().Err() != nil {

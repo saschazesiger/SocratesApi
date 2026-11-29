@@ -43,7 +43,14 @@ type Config struct {
 	ToolsDir   string // where the Python environment is created (in the data volume)
 	LlamaBin   string // the combined llama binary (quantize)
 	ModelsDir  string
+	// SpeechScript converts speech recognition models (Cohere Transcribe)
+	// for CrispASR; CrispASR's own converter lies next to it.
+	SpeechScript string
 }
+
+// SpeechQuant is what a speech model is converted to: 16 bits. The models
+// are small (2B), and CrispASR's quantised versions lose accuracy.
+const SpeechQuant = "F16"
 
 // Progress is the state of a conversion.
 type Progress struct {
@@ -157,8 +164,12 @@ func (c *Converter) log(format string, args ...any) {
 // Start queues a conversion.
 func (c *Converter) Start(m store.Model, repo *hf.Repo) {
 	ctx, cancel := context.WithCancel(context.Background())
+	steps := 5
+	if repo.Speech {
+		steps = 4 // no quantising
+	}
 	j := &job{model: m, repo: repo, ctx: ctx, cancel: cancel, dlDone: make(chan error, 1),
-		p: Progress{ModelID: m.ID, Step: 0, Steps: 5, Title: "Waiting", Message: "Queued"}}
+		p: Progress{ModelID: m.ID, Step: 0, Steps: steps, Title: "Waiting", Message: "Queued"}}
 	c.mu.Lock()
 	if old := c.jobs[m.ID]; old != nil {
 		old.cancel()
@@ -220,7 +231,7 @@ func (c *Converter) Progress() []Progress {
 				if d.ModelID == j.model.ID && d.Total > 0 {
 					f := float64(d.Done) / float64(d.Total)
 					p.Message = fmt.Sprintf("%.1f of %.1f GB", float64(d.Done)/(1<<30), float64(d.Total)/(1<<30))
-					p.Progress = (2 + f) / 5
+					p.Progress = (2 + f) / float64(p.Steps)
 				}
 			}
 		}
@@ -286,6 +297,10 @@ func (c *Converter) run(j *job) error {
 		return ctx.Err()
 	}
 
+	if j.repo.Speech {
+		return c.convertSpeech(j, dir, src)
+	}
+
 	// 4. Convert to a 16-bit GGUF (and the vision projector, if there is one).
 	bf16 := filepath.Join(dir, "model-bf16.gguf")
 	c.step(j, 4, "Converting to GGUF", "Writing a 16-bit GGUF", 0)
@@ -329,6 +344,35 @@ func (c *Converter) run(j *job) error {
 			j.model.Size += mst.Size()
 		}
 	}
+	c.log("%s: done, %s (%.1f GB)", j.model.ID, out, float64(st.Size())/(1<<30))
+	return nil
+}
+
+// convertSpeech is step 4 for a speech recognition model: CrispASR's
+// converter, through Socrates' script that fills in what checkpoints saved
+// by transformers 5 lack, writes a 16-bit GGUF.
+func (c *Converter) convertSpeech(j *job, dir, src string) error {
+	if _, err := os.Stat(c.cfg.SpeechScript); c.cfg.SpeechScript == "" || err != nil {
+		return errors.New("the converter for speech recognition models is not in this image; update Socrates API")
+	}
+	out := "model-" + SpeechQuant + ".gguf"
+	c.step(j, 4, "Converting to GGUF", "Writing a 16-bit GGUF for CrispASR", 0)
+	tmp := filepath.Join(dir, out+".part")
+	if err := c.exec(j.ctx, j, 4, c.venvPython(), c.cfg.SpeechScript, "--model-dir", src, "--output", tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("converting failed: %w", err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, out)); err != nil {
+		return err
+	}
+	st, err := os.Stat(filepath.Join(dir, out))
+	if err != nil {
+		return err
+	}
+	_ = os.RemoveAll(src)
+	j.model.Files = []store.File{{Path: out, Size: st.Size()}}
+	j.model.MMProj = ""
+	j.model.Size = st.Size()
 	c.log("%s: done, %s (%.1f GB)", j.model.ID, out, float64(st.Size())/(1<<30))
 	return nil
 }

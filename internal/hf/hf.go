@@ -86,6 +86,7 @@ type apiModel struct {
 	CardData     struct {
 		License   any `json:"license"`
 		BaseModel any `json:"base_model"`
+		Language  any `json:"language"`
 	} `json:"cardData"`
 	Config struct {
 		Architectures []string `json:"architectures"`
@@ -181,8 +182,16 @@ type Repo struct {
 	Convertible bool       `json:"convertible"`
 	MoE         bool       `json:"moe"`
 	Safetensors int64      `json:"safetensorsBytes"`
-	Files       []RepoFile `json:"-"`
+	// Speech: a speech recognition model that Socrates converts for
+	// CrispASR (not for llama.cpp); Languages are those of its model card.
+	Speech    bool       `json:"speech"`
+	Languages []string   `json:"languages"`
+	Files     []RepoFile `json:"-"`
 }
+
+// SpeechArchs are the Hugging Face model types Socrates converts to GGUF for
+// CrispASR, its runtime for speech recognition models.
+var SpeechArchs = map[string]bool{"cohere_asr": true}
 
 // File returns a file of the repository by name.
 func (r *Repo) File(name string) (RepoFile, bool) {
@@ -282,6 +291,18 @@ func (c *Client) Repo(ctx context.Context, id string) (*Repo, error) {
 	r.GGUF = len(ggufs) > 0
 	r.Variants = groupVariants(ggufs)
 	r.Convertible = !r.GGUF && r.Safetensors > 0 && len(m.Config.Architectures) > 0
+	r.Speech = SpeechArchs[m.Config.ModelType]
+	r.Languages = []string{}
+	switch l := m.CardData.Language.(type) {
+	case string:
+		r.Languages = append(r.Languages, l)
+	case []any:
+		for _, x := range l {
+			if s, ok := x.(string); ok {
+				r.Languages = append(r.Languages, s)
+			}
+		}
+	}
 	if !r.GGUF {
 		r.Quantized, _ = c.quantized(ctx, id)
 	}

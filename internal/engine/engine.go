@@ -29,8 +29,9 @@ import (
 type Config struct {
 	ServerBin string // llama-server
 	LlamaBin  string // the combined llama binary (fit-params)
-	Port      int    // the port llama-server listens on, on 127.0.0.1
+	Port      int    // the port llama-server (or CrispASR) listens on, on 127.0.0.1
 	ModelsDir string
+	CrispASR  string // crispasr, which runs speech recognition models
 }
 
 // States of the engine.
@@ -42,6 +43,9 @@ const (
 	Ready    = "ready"
 	Failed   = "error"
 	Crashed  = "crashed"
+	// Unloaded: auto mode took the model out of memory after it had no
+	// requests for a while; the next request loads it again.
+	Unloaded = "unloaded"
 )
 
 // Status is what the interface shows about the engine.
@@ -54,6 +58,7 @@ type Status struct {
 	Error     string   `json:"error"`
 	ModelID   string   `json:"modelId"`
 	ModelName string   `json:"modelName"`
+	Kind      string   `json:"kind"` // "transcription" for a speech model
 	Ctx       int      `json:"ctx"`
 	Slots     int      `json:"slots"`
 	Restarts  int      `json:"restarts"`
@@ -88,6 +93,7 @@ type Engine struct {
 	snapshot   sysinfo.Snapshot
 	logs       []string
 	restartReq bool
+	parked     bool // auto mode unloaded the active model
 
 	childProgress float64 // llama.cpp's own loading progress
 	readStart     time.Time
@@ -134,9 +140,90 @@ func (e *Engine) Activate(id string) error {
 	e.mu.Lock()
 	e.status.Restarts = 0
 	e.restartReq = true // also when it is the active model already (after an error)
+	e.parked = false
 	e.mu.Unlock()
 	e.kick()
 	return nil
+}
+
+// Use makes a model the active one for a request in auto mode: it loads it
+// if it is unloaded, switches to it if another one runs, and leaves it be
+// if it runs already (unlike Activate, which restarts it).
+func (e *Engine) Use(id string, name string) error {
+	switched := e.ActiveID() != id
+	if switched {
+		if err := e.st.SetJSON(activeKey, id); err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	wasParked := e.parked
+	e.parked = false
+	if switched || (wasParked && e.status.State == Unloaded) || e.status.State == Stopped {
+		// Not ready from now on, so no request reaches the old server
+		// before the run loop has stopped it.
+		restarts := e.status.Restarts
+		if switched {
+			restarts = 0
+		}
+		e.status = Status{State: Starting, Message: "Loading " + name, Since: store.Now(), ModelID: id, ModelName: name, Restarts: restarts}
+	}
+	e.mu.Unlock()
+	if e.OnChange != nil {
+		e.OnChange()
+	}
+	e.kick()
+	return nil
+}
+
+// Park unloads the active model without deactivating it (auto mode, after
+// a while without requests); it reports whether a model was loaded.
+func (e *Engine) Park() bool {
+	e.mu.Lock()
+	if e.parked || e.run == nil {
+		e.mu.Unlock()
+		return false
+	}
+	e.parked = true
+	e.mu.Unlock()
+	e.kick()
+	return true
+}
+
+// Unpark loads the active model again if auto mode had unloaded it.
+func (e *Engine) Unpark() {
+	e.mu.Lock()
+	was := e.parked
+	e.parked = false
+	e.mu.Unlock()
+	if was {
+		e.kick()
+	}
+}
+
+// SetParked starts the engine with the active model unloaded (auto mode
+// loads it with the first request); call it before Run.
+func (e *Engine) SetParked() {
+	e.mu.Lock()
+	e.parked = true
+	e.mu.Unlock()
+}
+
+// ReadyAt is when the running model became ready (zero if it is not).
+func (e *Engine) ReadyAt() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.status.State != Ready {
+		return time.Time{}
+	}
+	return e.readyAt
+}
+
+// Loaded reports whether a model runs or loads (and could be unloaded).
+func (e *Engine) Loaded() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.run != nil && !e.parked
 }
 
 // Stop unloads the model; no model is active afterwards.
@@ -153,6 +240,7 @@ func (e *Engine) Restart() {
 	e.mu.Lock()
 	e.restartReq = true
 	e.status.Restarts = 0
+	e.parked = false
 	e.mu.Unlock()
 	e.kick()
 }
@@ -213,18 +301,31 @@ func (e *Engine) BaseURL() string { return "http://127.0.0.1:" + strconv.Itoa(e.
 
 // WaitReady blocks until the engine is ready, the context ends, or no model
 // is active (then it returns an error at once).
-func (e *Engine) WaitReady(ctx context.Context) error {
+func (e *Engine) WaitReady(ctx context.Context) error { return e.WaitFor(ctx, "") }
+
+// WaitFor is WaitReady for one model: it waits until that model is ready
+// ("" for whichever is active).
+func (e *Engine) WaitFor(ctx context.Context, id string) error {
 	for {
 		st := e.Status()
 		switch st.State {
 		case Ready:
-			return nil
+			if id == "" || st.ModelID == id {
+				return nil
+			}
 		case Stopped:
 			if e.ActiveID() == "" {
 				return errors.New("no model is active: activate one on the Models page of Socrates API")
 			}
+		case Unloaded:
+			e.Unpark()
 		case Failed:
-			return fmt.Errorf("the model could not be started: %s", st.Error)
+			if id == "" || st.ModelID == id {
+				return fmt.Errorf("the model could not be started: %s", st.Error)
+			}
+		}
+		if id != "" && e.ActiveID() != id {
+			return errors.New("another model was activated on the Models page while this request waited; send it again")
 		}
 		select {
 		case <-ctx.Done():
@@ -241,6 +342,9 @@ func (e *Engine) Plan(ctx context.Context, m store.Model, s Settings) (Plan, err
 	meta, f, err := ReadMeta(paths, mmproj != "")
 	if err != nil {
 		return Plan{}, fmt.Errorf("the model file cannot be read: %v", err)
+	}
+	if meta.Kind == KindTranscription {
+		return speechPlan(paths, meta), nil
 	}
 	sys := e.systemFor(m.ID)
 	if held := e.engineVRAM(); held > 0 {
@@ -342,10 +446,29 @@ func (e *Engine) Run(ctx context.Context) {
 		cur := e.run
 		restart := e.restartReq
 		e.restartReq = false
+		parked := e.parked && active != ""
+		if parked && cur != nil && (e.status.State == Ready || e.status.State == Loading || e.status.State == Starting || e.status.State == Planning) {
+			// Not ready from here on, in the same lock as Use clears the flag.
+			e.status.State = Starting
+			e.status.Message = "Unloading the model"
+			e.status.Progress = nil
+			e.status.Since = store.Now()
+		}
 		state := e.status.State
 		e.mu.Unlock()
 
 		switch {
+		case parked:
+			if cur != nil {
+				e.stopRun(cur)
+			}
+			if state != Unloaded {
+				e.set(func(s *Status) {
+					*s = Status{State: Unloaded, Since: store.Now(), ModelID: model.ID, ModelName: model.Name, Kind: kindOf(model),
+						Message: "Unloaded after a while without requests (auto mode); the next request loads it again."}
+				})
+				e.clearPlacement()
+			}
 		case active == "":
 			if cur != nil {
 				e.stopping()
@@ -480,8 +603,21 @@ func (e *Engine) startRun(parent context.Context, m store.Model) {
 
 func progress(v float64) *float64 { return &v }
 
+// kindOf is a model's kind as its metadata says.
+func kindOf(m store.Model) string {
+	var meta struct {
+		Kind string `json:"kind"`
+	}
+	_ = json.Unmarshal(m.Meta, &meta)
+	return meta.Kind
+}
+
 // runModel plans, starts and follows one llama-server until it exits.
 func (e *Engine) runModel(ctx context.Context, m store.Model) {
+	if kindOf(m) == KindTranscription {
+		e.runSpeech(ctx, m)
+		return
+	}
 	e.set(func(s *Status) {
 		restarts := s.Restarts
 		*s = Status{State: Planning, Message: "Planning where the model goes: GPU, RAM or NVMe", Since: store.Now(),
