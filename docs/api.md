@@ -6,7 +6,7 @@ The model API is OpenAI- and Anthropic-compatible and lives on the same port as 
 |---|---|
 | **Base URL** | `http://<host>:8080/v1` (Anthropic clients: `http://<host>:8080`) |
 | **Key** | `Authorization: Bearer sk-soc-…`, or `x-api-key: sk-soc-…` |
-| **Model** | any name: requests always go to the active model. `GET /v1/models` names it. |
+| **Model** | any name: requests go to the active model. In [auto mode](#-auto-mode) the name chooses the model. `GET /v1/models` names them. |
 
 Clients may call it by any host name (no host-name check on `/v1` and `/health`); keys protect it.
 
@@ -42,14 +42,46 @@ can reach the port; keys still work and are still counted.
 | POST | `/v1/embeddings` | needs an embedding model |
 | POST | `/v1/messages` | Anthropic Messages: streaming, tools, `thinking` blocks |
 | POST | `/v1/messages/count_tokens` | Anthropic token count |
+| POST | `/v1/audio/transcriptions` | needs a speech model: multipart `file` (wav, mp3, flac, ogg, m4a, webm, opus), `model`, `language` (else the model's setting), `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`); long recordings are split and joined |
 | GET | `/health` | no key needed: `200 {"status":"ready"}` or `503` |
 
 Everything else under `/v1/` is passed to llama-server as it is (for example `/v1/responses` where llama.cpp has it).
+
+A speech model answers only `/v1/audio/transcriptions`; other endpoints say so (`400`) unless auto mode loads a
+language model for them.
 
 **While the model loads** a request waits (up to 20 minutes, `SOCRATES_LOAD_TIMEOUT`) and then runs. With no
 active model it fails at once with `503` and a message that says so.
 
 **Errors** come in the OpenAI shape: `{"error": {"message": "…", "type": "…", "code": 401}}`.
+
+## 🔁 Auto mode
+
+*Settings* → **Auto mode**. Off by default: every request goes to the active model.
+
+| With auto mode on | |
+|---|---|
+| Choosing | `model` names the model: its id (`GET /v1/models`), its name or its Hugging Face repository (`Flurin17/cohere-transcribe-swiss-german`) |
+| Other names | `gpt-4o`, `whisper-1`, `local` … get the active model if it suits the endpoint, else the model of the right kind used last (`/v1/audio/transcriptions` → a speech model) |
+| Switching | one model in memory at a time; a request for another model waits until the running requests are done, then that model is loaded (requests that come meanwhile wait behind it) |
+| Unloading | after **Unload after** minutes without requests (15 by default; 0 = never); the next request loads it again |
+| `GET /v1/models` | every installed model, with `"kind": "transcription"` for speech models |
+
+Measured on an RTX 3090: switching to Qwen3-0.6B ~2 s, to Cohere Transcribe (4.1 GB) ~5 s, to Huihui Qwen3.8 27B
+(17 GB) ~26 s including the answer.
+
+## 🎙️ Transcription
+
+```sh
+curl http://<host>:8080/v1/audio/transcriptions -H "Authorization: Bearer $SOCRATES_API_KEY" \
+  -F file=@aufnahme.m4a -F model=cohere-transcribe-swiss-german-f16 -F language=de
+# {"text": "Die Lokomotiven hatten eine Handbremse."}
+```
+
+```python
+text = client.audio.transcriptions.create(model="cohere-transcribe-swiss-german-f16",
+                                          file=open("aufnahme.wav", "rb"), language="de").text
+```
 
 ## 🧩 opencode
 

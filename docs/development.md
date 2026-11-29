@@ -5,11 +5,11 @@
 | Path | What |
 |---|---|
 | `cmd/socrates/` | `main`: reads the environment, wires the packages |
-| `internal/engine/` | supervises llama-server: planning (`plan.go`), settings, start, child-protocol progress, crash restarts, placement measurement (`residency.go`: mincore, preload) |
+| `internal/engine/` | supervises llama-server: planning (`plan.go`), settings, start, child-protocol progress, crash restarts, placement measurement (`residency.go`: mincore, preload); CrispASR for speech models (`speech.go`); auto mode's `Use` / `Park` |
 | `internal/gguf/` | reads GGUF headers: metadata and the byte range of every tensor |
 | `internal/hf/` | Hugging Face: search, repository files, quantised versions, the resumable parallel downloader |
-| `internal/proxy/` | `/v1/*`: keys, wait-for-ready, streaming pass-through, live activity of every request |
-| `internal/convert/` | safetensors → GGUF → quantised GGUF |
+| `internal/proxy/` | `/v1/*`: keys, wait-for-ready, streaming pass-through, live activity of every request; auto mode (`route.go`: which model, leases, unloading when idle) |
+| `internal/convert/` | safetensors → GGUF → quantised GGUF; speech models → F16 GGUF for CrispASR (`scripts/convert-cohere-asr.py`) |
 | `internal/api/` | the interface's JSON API ([internal API](internal-api.md)) and the live status stream, registered on the Z-Dash server |
 | `internal/store/` | SQLite; the only place with SQL; `ServerKV` is the `kv` table as the Z-Dash server keeps its state in it |
 | `internal/sysinfo/` | GPU (nvidia-smi), RAM, disk, CPU |
@@ -25,6 +25,10 @@
 | Prompt progress of a request | `return_progress: true`; for API clients Socrates removes those extra chunks again |
 | Queue and API requests without a stream | `GET /slots` while requests are in flight |
 | Weights in RAM | `mincore` over the byte ranges of the CPU tensors; `/proc/<pid>/io` while the files are read in |
+
+Speech models (`meta.kind` `transcription`, GGUF architecture `cohere-transcribe`) run in `crispasr --server` on
+the same port range: ready when its `/health` answers, VRAM measured as the GPU's use before and after the start.
+CrispASR is pinned in the Dockerfile too (`CRISPASR_VERSION`, checksums of the tarball and of its converter).
 
 The llama.cpp build is pinned in the [Dockerfile](../Dockerfile) (`LLAMA_CPP_BUILD`, `LLAMA_CPP_COMMIT`). After
 an update check the child protocol and the log lines still match (`go test ./...` covers the parsers).

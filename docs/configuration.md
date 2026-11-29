@@ -14,8 +14,10 @@
 | `SOCRATES_TUNNEL_LISTEN` | a Unix socket in `/data/run` | where `cloudflared` reaches Socrates; a loopback address or nothing |
 | `SOCRATES_CLOUDFLARED` | the one on the `PATH` (the image brings a pinned one), else downloaded into `/data/bin` | the `cloudflared` the tunnel runs |
 | `SOCRATES_LOAD_TIMEOUT` | `20m` | how long an API request waits for a loading model |
-| `SOCRATES_ENGINE_PORT` | `8181` | port of llama-server on `127.0.0.1` inside the container |
+| `SOCRATES_ENGINE_PORT` | `8181` | first port of llama-server or CrispASR on `127.0.0.1` (the next free one is taken: a port just used stays blocked for a minute) |
 | `SOCRATES_LLAMA_SERVER`, `SOCRATES_LLAMA` | `/app/llama-server`, `/app/llama` | llama.cpp binaries |
+| `SOCRATES_CRISPASR` | `/opt/crispasr/crispasr` | CrispASR, which runs speech recognition models |
+| `SOCRATES_SPEECH_CONVERT` | `/opt/crispasr-convert/convert-cohere-asr.py` | the converter for speech models (CrispASR's next to it) |
 | `SOCRATES_CONVERT_SCRIPTS`, `SOCRATES_PYTHON` | `/opt/llama-convert`, `python3` | the converter |
 
 The host-name check does not apply to `/v1` and `/health`: clients may use any name (keys protect `/v1`). Through the

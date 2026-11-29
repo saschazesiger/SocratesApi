@@ -33,9 +33,10 @@ Pick any model on Hugging Face, see exactly where it lives (GPU, RAM, NVMe) and 
 | 🧮 **Placement planned by llama.cpp itself** | Before a model loads, llama.cpp's own fit decides what goes on the GPU and what stays in RAM, for exactly your GPU and context. Nothing is guessed. |
 | 🧠 **GPU → RAM → NVMe** | Too large for the GPU? The experts of a MoE model move to RAM, layer by layer. Too large for RAM? The rest is read from the NVMe. You see every GB of it, live. |
 | 🎚️ **Everything adjustable** | Context, layers on the GPU, MoE experts in RAM, KV cache precision, mmap / mlock / RAM, MTP, sampling, any llama.cpp flag. A preview shows the placement before you save. |
-| 🔥 **Always loaded** | One model is active and stays in memory. It restarts by itself after a crash; requests wait while it loads instead of failing. |
+| 🔥 **Always loaded, or auto mode** | One model is active and stays in memory. It restarts by itself after a crash; requests wait while it loads instead of failing. In auto mode each request names its model: it is loaded for it, and unloaded after a while without requests. |
+| 🎙️ **Speech recognition** | `/v1/audio/transcriptions` with speech models such as Cohere Transcribe (e.g. its Swiss German fine-tune), run by CrispASR on the GPU. |
 | 💬 **Chat that shows what happens** | One status line: queued, reading the prompt (with tokens and tok/s), thinking, writing. Plus the engine log, one click away. |
-| 🔌 **Standard API** | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, `/v1/messages` (Anthropic). Tools, streaming, reasoning. Works with opencode, the OpenAI and Anthropic SDKs. |
+| 🔌 **Standard API** | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, `/v1/messages` (Anthropic), `/v1/audio/transcriptions`. Tools, streaming, reasoning. Works with opencode, the OpenAI and Anthropic SDKs. |
 | 🔑 **API keys** | One key per app, revoke any time, usage per key, every request in a log. |
 | 🛠️ **No GGUF? Convert it** | For repositories with only safetensors, Socrates downloads, converts and quantises them for you. |
 | 🌐 **Remote access, built in** | *Settings* → *Remote access* sets up a Cloudflare tunnel with a login by e-mail (Cloudflare Access): the interface from anywhere, no open port. |
@@ -195,5 +196,6 @@ Rules for changes are in [AGENTS.md](AGENTS.md); everything else in [Development
 MIT, see [LICENSE](LICENSE). Socrates API stands on:
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) for inference, the fit and the conversion (MIT, the official CUDA image is the base).
+- [CrispASR](https://github.com/CrispStrobe/CrispASR) for speech recognition models (MIT, its CUDA release build and its Cohere converter).
 - [Z-Dash](https://github.com/saschazesiger/Z-Dash) for the whole interface and its server: sign-in, guards, live updates, the Cloudflare tunnel (MIT, the Go module `github.com/saschazesiger/Z-Dash/server`).
 - [Hugging Face Hub](https://huggingface.co) for models.

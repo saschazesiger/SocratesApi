@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- 🎙️ **Speech recognition.** Speech models run in [CrispASR](https://github.com/CrispStrobe/CrispASR) (pinned in the
+  image, CUDA): `POST /v1/audio/transcriptions`, OpenAI-compatible (wav, mp3, flac, ogg, m4a, webm, opus; long
+  recordings are split; `json`, `text`, `verbose_json`, `srt`, `vtt`). Cohere Transcribe and its fine-tunes are
+  converted from safetensors to a 16-bit GGUF (*Add a model* → *Convert for speech recognition*), also those saved by
+  transformers 5 such as `Flurin17/cohere-transcribe-swiss-german`: it transcribes the examples of its model card word
+  for word, ~50× real time on an RTX 3090, 4.4 GB VRAM. Each speech model has a default language (*Settings*).
+- 🔁 **Auto mode** (*Settings* → *Auto mode*, off by default): a request's `model` chooses the model, Socrates loads it
+  and unloads the one before (one model in memory); a switch waits for the running requests. Names that match no
+  model get one of the right kind (`whisper-1` → the speech model). After *Unload after* minutes without requests
+  (15 by default, 0 = never) the model leaves memory; the next request loads it again. `GET /v1/models` lists all
+  models then.
+- 🔧 Each engine start takes a free port from `SOCRATES_ENGINE_PORT` up: a server that just stopped leaves its port
+  blocked for a minute.
 - 🌐 **Remote access.** *Settings* → *Remote access* sets up a Cloudflare tunnel from an API token: the tunnel, a DNS
   record, Cloudflare Access with a one-time PIN by e-mail for the addresses you list, `cloudflared` (downloaded into
   `/data/bin` when missing, checksummed) and a check from outside. No open port; the local address and the password

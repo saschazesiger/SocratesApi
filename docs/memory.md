@@ -108,6 +108,8 @@ and also works while another model runs (it plans against the VRAM that model wo
 - After the start, Socrates drops the file cache of the weights that went to the GPU and of all other models, then
   reads the RAM weights in (never more than the free RAM, minus 4 GB).
 - Requests that arrive while the model loads wait for it (up to 20 minutes) instead of failing.
+- In [auto mode](api.md#-auto-mode) the model leaves memory after a while without requests and the next request
+  loads it again; a request for another model swaps them.
 
 ## 🧪 Measured on an RTX 3090, 64 GB RAM, NVMe
 
