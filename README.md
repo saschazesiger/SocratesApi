@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🏛️ Socrates API
+<img src="web/img/logo.png" alt="Socrates API" width="96">
+
+# Socrates API
 
 **Self-host LLMs on your own GPU, in one container.**<br>
 Pick any model on Hugging Face, see exactly where it lives (GPU, RAM, NVMe) and use it through an OpenAI- and Anthropic-compatible API.
