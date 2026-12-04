@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 # The llama.cpp build Socrates API runs on. Update both together: the
 # server image and the conversion scripts of the same build.
-ARG LLAMA_CPP_BUILD=b12316
-ARG LLAMA_CPP_COMMIT=5d4c8eeb24db049acf74bd6f354bed6eaeffc7dc
+ARG LLAMA_CPP_BUILD=b12973
+ARG LLAMA_CPP_COMMIT=59b716523f1ba73be12a9f0f51eb4c072b7fa523
 
 FROM golang:1.27-alpine AS build
 WORKDIR /src

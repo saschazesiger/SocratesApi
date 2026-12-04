@@ -117,6 +117,7 @@ and also works while another model runs (it plans against the VRAM that model wo
 |---|---|---|---|---|
 | Huihui Qwen3.8 27B UD-Q4_K_XL | 17.4 GB | all on the GPU, 128k context, MTP | ~68 tok/s | ~1 400 tok/s (34k prompt) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 77.9 GB | experts of 31 of 48 layers in RAM (31 GB), 27 GB lookup table on the NVMe | ~28 tok/s | ~26 tok/s (short prompts, CPU-bound) |
+| Qwen4 35B-A3B UD-Q4_K_M (llama.cpp b12973) | 23.7 GB + 11.5 GB n-gram table | 128k context (1.9 GB KV cache), experts of 7 of 41 layers in RAM (3.6 GB), n-gram table read from the NVMe, vision, MTP | ~95 tok/s | ~1 200 tok/s (35k prompt) |
 | Huihui Qwen3.6 35B-A3B abliterated MTP Q4_K | 21.7 GB | all on the GPU, 44k context, vision, MTP | ~200 tok/s | ~4 500 tok/s |
 | Huihui Qwen3.8 Flash-Next abliterated v2 UD-IQ4_XS | 93.7 GB | experts of 37 of 48 layers in RAM (43 GB), 29 GB lookup table on the NVMe, no vision, micro-batch 4096 | ~22 tok/s | ~430 tok/s (5.6k prompt) |
 | ″ with **256k context** | 93.7 GB | experts of 41 of 48 layers in RAM, 4.4 GB KV cache, 22.8 GB VRAM | ~17 tok/s (1k), ~14 (93k), ~9 (243k) | ~600 tok/s (93k and 243k prompts) |

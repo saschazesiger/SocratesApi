@@ -9,7 +9,7 @@ Pick any model on Hugging Face, see exactly where it lives (GPU, RAM, NVMe) and 
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-146c2e)
 ![Go 1.27](https://img.shields.io/badge/go-1.27-00add8)
-![llama.cpp b12316](https://img.shields.io/badge/llama.cpp-b12316-6750a4)
+![llama.cpp b12973](https://img.shields.io/badge/llama.cpp-b12973-6750a4)
 [![Image: ghcr.io/saschazesiger/socrates-api](https://img.shields.io/badge/image-ghcr.io%2Fsaschazesiger%2Fsocrates--api-0b57d0)](https://github.com/saschazesiger/SocratesApi/pkgs/container/socrates-api)
 [![CI](https://github.com/saschazesiger/SocratesApi/actions/workflows/ci.yml/badge.svg)](https://github.com/saschazesiger/SocratesApi/actions/workflows/ci.yml)
 

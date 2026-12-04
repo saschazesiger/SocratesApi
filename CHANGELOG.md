@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 🦙 **llama.cpp b12973**: runs Qwen4 (`qwen4exp`, e.g. `unsloth/Qwen4-35B-A3B-GGUF`, with its n-gram table as the
+  second part).
 - 🎙️ **Speech recognition.** Speech models run in [CrispASR](https://github.com/CrispStrobe/CrispASR) (pinned in the
   image, CUDA): `POST /v1/audio/transcriptions`, OpenAI-compatible (wav, mp3, flac, ogg, m4a, webm, opus; long
   recordings are split; `json`, `text`, `verbose_json`, `srt`, `vtt`). Cohere Transcribe and its fine-tunes are
