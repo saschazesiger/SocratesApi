@@ -263,8 +263,12 @@ func (s *Server) newModelID(repo, quant string) string {
 	name := strings.ToLower(path.Base(repo))
 	name = strings.TrimSuffix(strings.TrimSuffix(name, "-gguf"), "_gguf")
 	base := slugRe.ReplaceAllString(name, "-")
-	if q := strings.ToLower(quant); q != "" && !strings.Contains(base, q) {
-		base += "-" + slugRe.ReplaceAllString(q, "-")
+	if q := slugRe.ReplaceAllString(strings.ToLower(quant), "-"); q != "" && !strings.Contains(base, q) {
+		// "…-abliterated-UD" with "UD-Q4_K_M" gives "…-abliterated-ud-q4_k_m", not "…-ud-ud-q4_k_m".
+		if lead, _, ok := strings.Cut(q, "-"); ok && strings.HasSuffix(base, "-"+lead) {
+			q = strings.TrimPrefix(q, lead+"-")
+		}
+		base += "-" + q
 	}
 	base = strings.Trim(base, "-.")
 	if len(base) > 80 {

@@ -417,3 +417,17 @@ func TestHFTokenIsSealed(t *testing.T) {
 		t.Fatal("the token was not removed")
 	}
 }
+
+func TestNewModelID(t *testing.T) {
+	r := newRig(t, openStore(t))
+	for _, c := range []struct{ repo, quant, want string }{
+		{"huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF", "Q4_K", "huihui-qwen3.8-27b-abliterated-q4_k"},
+		{"unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_M", "qwen4-35b-a3b-ud-q4_k_m"},
+		{"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "UD-Q4_K_M", "qwen4-35b-a3b-abliterated-ud-q4_k_m"},
+		{"x/Model-Q4_K_M-GGUF", "Q4_K_M", "model-q4_k_m"},
+	} {
+		if got := r.srv.newModelID(c.repo, c.quant); got != c.want {
+			t.Errorf("newModelID(%q, %q) = %q, want %q", c.repo, c.quant, got, c.want)
+		}
+	}
+}
